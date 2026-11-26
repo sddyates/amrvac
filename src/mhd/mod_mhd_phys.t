@@ -3254,6 +3254,7 @@ contains
     double precision, parameter :: trac_delta=0.25d0
     double precision :: Te(ixI^S),lts(ixI^S)
     double precision, dimension(1:ndim) :: Bdir, bunitvec
+    double precision :: bunit_cell(ixI^S,1:ndim)
     double precision, dimension(ixI^S,1:ndim) :: gradT
     double precision :: ltrc,ltrp,altr
     ! TRAC-7 (Johnston et al. 2021, A&A 654 A2) field-aligned local method
@@ -3467,6 +3468,7 @@ contains
             bunitvec(3)=0.d0
           end if
           }
+          bunit_cell(ix^D,1:ndim)=bunitvec(1:ndim)
           ! temperature length scale inversed
           lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
           ! fraction of cells size to temperature length scale
@@ -3507,6 +3509,7 @@ contains
             bunitvec(3)=0.d0
           end if
          }
+          bunit_cell(ix^D,1:ndim)=bunitvec(1:ndim)
           ! temperature length scale inversed
           lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
           ! fraction of cells size to temperature length scale
@@ -3519,14 +3522,14 @@ contains
       ixP^L=ixO^L^LADD1;
      {do ix^DB=ixPmin^DB,ixPmax^DB\}
         {^IFTWOD
-        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*bunitvec(1)**2+&
-                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*bunitvec(2)**2)
+        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*bunit_cell(ix^D,1)**2+&
+                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*bunit_cell(ix^D,2)**2)
         block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
         }
         {^IFTHREED
-        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*bunitvec(1)**2+&
-                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*bunitvec(2)**2+&
-                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*bunitvec(3)**2)
+        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*bunit_cell(ix^D,1)**2+&
+                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*bunit_cell(ix^D,2)**2+&
+                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*bunit_cell(ix^D,3)**2)
         block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
         }
      {end do\}
