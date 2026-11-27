@@ -686,6 +686,8 @@ mod_particles.o: mod_particle_sample.mod
 mod_pfss.o: mod_comm_lib.mod
 mod_pfss.o: mod_fft.mod
 mod_pfss.o: mod_global_parameters.mod
+mod_pfss_ct.o: mod_comm_lib.mod
+mod_pfss_ct.o: mod_global_parameters.mod
 mod_phys_dict.o: mod_global_parameters.mod
 mod_physics.o: mod_comm_lib.mod
 mod_physics.o: mod_global_parameters.mod
