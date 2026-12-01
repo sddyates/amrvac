@@ -25,6 +25,7 @@
 module mod_supertimestepping
   use mod_geometry
   use mod_comm_lib, only: mpistop
+  use mod_global_parameters, only: ndt_diag_cell
   use mod_eos_container, only: eos   !> PI temperature cache refresh via eos%update_eos
   implicit none
   private
@@ -130,6 +131,8 @@ module mod_supertimestepping
     !> the centre of the block that set dt_expl
     logical :: dt_capped = .false.
     double precision :: x_expl(1:^ND) = 0.0d0
+    !> and the limiting cell in that block (layout of dt_diag_cell)
+    double precision :: cell_expl(ndt_diag_cell) = 0.0d0
 
     !>types used for send/recv ghosts, see mod_ghostcells_update
     integer, dimension(-1:1^D&) :: type_send_srl_sts_1, type_recv_srl_sts_1
@@ -388,6 +391,7 @@ contains
     ! dt_diagnose: the centre of this rank's limiting block, and (dt, rank)
     ! pairs for MPI_MINLOC
     double precision :: xblock_mype(1:ndim), pair_mype(2), pair_min(2)
+    double precision :: cell_mype(ndt_diag_cell)
     integer:: iigrid, igrid, ncycles
     type(sts_term), pointer  :: temp,oldTemp
     nullify(oldTemp)
@@ -397,6 +401,7 @@ contains
       dt_modified2 = .false.
       dtmin_mype=bigdouble
       xblock_mype=0.0d0
+      cell_mype=0.0d0
       !$OMP PARALLEL DO PRIVATE(igrid,dx^D,dtblock) REDUCTION(min:dtmin_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
          ! maybe the following global variables are needed in get_dt!
@@ -405,12 +410,15 @@ contains
          block=>ps(igrid)
          ! end maybe the following global variables are needed in get_dt!!!!!!!
          dx^D=rnode(rpdx^D_,igrid);
+         ! A term whose dt routine does not fill dt_diag_cell reports zeros.
+         if(dt_diagnose) dt_diag_cell=0.0d0
          dtblock=sts_dtpar * temp%sts_getdt(ps(igrid)%w,ixG^LL,ixM^LL,dx^D,ps(igrid)%x)
          ! The location is only kept for the diagnostic; the comparison is
          ! made before the min so that it sees the old minimum.
          if(dt_diagnose .and. dtblock<dtmin_mype) then
            !$OMP CRITICAL(sts_diag_loc)
            ^D&xblock_mype(^D)=0.5d0*(rnode(rpxmin^D_,igrid)+rnode(rpxmax^D_,igrid));
+           cell_mype=dt_diag_cell
            !$OMP END CRITICAL(sts_diag_loc)
          end if
          dtmin_mype=min(dtmin_mype, dtblock)
@@ -429,6 +437,8 @@ contains
         call MPI_ALLREDUCE(pair_mype,pair_min,1,MPI_2DOUBLE_PRECISION,MPI_MINLOC,icomm,ierrmpi)
         temp%x_expl = xblock_mype
         call MPI_BCAST(temp%x_expl,ndim,MPI_DOUBLE_PRECISION,nint(pair_min(2)),icomm,ierrmpi)
+        temp%cell_expl = cell_mype
+        call MPI_BCAST(temp%cell_expl,ndt_diag_cell,MPI_DOUBLE_PRECISION,nint(pair_min(2)),icomm,ierrmpi)
       end if
 
       ! Note that as for some term it may happen that the dt is modified: it may be reduced if the
@@ -455,10 +465,11 @@ contains
 
   !> For dt_diagnose: the values set_dt_sts_ncycles stored for each STS term,
   !> in the order the terms were added, up to nmax terms
-  subroutine sts_diag_values(nmax, nterms, dt_expl, s, capped, x_expl)
+  subroutine sts_diag_values(nmax, nterms, dt_expl, s, capped, x_expl, cell_expl)
     integer, intent(in) :: nmax
     integer, intent(out) :: nterms
     double precision, intent(out) :: dt_expl(nmax), x_expl(1:^ND,nmax)
+    double precision, intent(out) :: cell_expl(ndt_diag_cell,nmax)
     integer, intent(out) :: s(nmax)
     logical, intent(out) :: capped(nmax)
     type(sts_term), pointer :: temp
@@ -472,6 +483,7 @@ contains
       s(nterms) = temp%s
       capped(nterms) = temp%dt_capped
       x_expl(:,nterms) = temp%x_expl
+      cell_expl(:,nterms) = temp%cell_expl
       temp => temp%next
     end do
 

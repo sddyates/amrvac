@@ -266,6 +266,9 @@ contains
     double precision :: tmp(ixO^S),hfs(ixO^S),blocal(1:ndir),Bmag
     double precision :: dtdiff_tcond,maxtmp2
     integer          :: idims,ix^D
+    ! dt_diagnose: the cell that sets the limit of each direction
+    double precision :: rate(ixO^S), maxrate_lim
+    integer          :: iloc(1:ndim), ixl^D, idims_lim
 
 
     ! B
@@ -341,8 +344,33 @@ contains
       dtdiff_tcond=1.d0/(tc_gamma_1*maxtmp2+smalldouble)
       ! limit the time step
       dtnew=min(dtnew,dtdiff_tcond)
+      if(dt_diagnose) then
+        if(idims==1) then
+          dt_diag_cell(2:15)=0.0d0
+          dt_diag_cell(5:7)=bigdouble
+          maxrate_lim=-1.0d0
+        end if
+        dt_diag_cell(4+idims)=dtdiff_tcond
+        ! The same expression as maxtmp2, kept as an array for its location.
+        rate(ixO^S)=tmp(ixO^S)*mf(ixO^S,idims)**2/(rho(ixO^S)*block%ds(ixO^S,idims)**2)
+        if(maxtmp2>maxrate_lim) then
+          maxrate_lim=maxtmp2
+          idims_lim=idims
+          iloc=maxloc(rate(ixO^S))
+          ^D&ixl^D=ixOmin^D-1+iloc(^D);
+        end if
+      end if
     end do
     dtnew=dtnew/dble(ndim)
+    if(dt_diagnose) then
+      dt_diag_cell(1)=dble(idims_lim)
+      dt_diag_cell(2:1+ndim)=x(ixl^D,1:ndim)
+      dt_diag_cell(8)=Te(ixl^D)*unit_temperature
+      dt_diag_cell(9)=rho(ixl^D)*unit_density
+      dt_diag_cell(10:9+ndir)=mf(ixl^D,1:ndir)
+      dt_diag_cell(13:12+ndim)=block%ds(ixl^D,1:ndim)
+      dt_diag_cell(16)=tmp(ixl^D)
+    end if
   end function get_tc_dt_mhd
 
   !> anisotropic thermal conduction with slope limited symmetric scheme

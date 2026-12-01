@@ -205,10 +205,16 @@ contains
         logical, save :: opened = .false.
         integer :: nterms, iterm, idims, s_sts(nmax_sts)
         double precision :: dt_expl(nmax_sts), x_expl(1:ndim,nmax_sts)
+        double precision :: cell_expl(ndt_diag_cell,nmax_sts)
         logical :: capped(nmax_sts)
         character(len=1024) :: filename
+        ! Column names of the limiting cell, in the layout of dt_diag_cell
+        character(len=8), parameter :: cell_names(ndt_diag_cell) = [character(len=8) :: &
+             'lim_dir', 'cx1', 'cx2', 'cx3', 'dt_dir1', 'dt_dir2', 'dt_dir3', 'T_K', &
+             'rho_cgs', 'b1', 'b2', 'b3', 'ds1', 'ds2', 'ds3', 'kappa']
+        integer :: icell
 
-        call sts_diag_values(nmax_sts, nterms, dt_expl, s_sts, capped, x_expl)
+        call sts_diag_values(nmax_sts, nterms, dt_expl, s_sts, capped, x_expl, cell_expl)
         if (mype /= 0) return
 
         if (.not. opened) then
@@ -221,6 +227,10 @@ contains
                ' s (cycles per STS application; with sourcetype_sts split, two applications'// &
                ' of dt/2 per step), capped (1 if sts_ncycles lowered dt), x_expl (centre of'// &
                ' the limiting block). x_courant: the cell that sets dt_courant.'
+          write(unit_diag,'(a)') '# Then the limiting cell of that block: lim_dir (direction that'// &
+               ' sets the limit), cx (its position), dt_dir (explicit dt of each direction in the'// &
+               ' block, before /ndim and sts_dtpar), T_K, rho_cgs, b (unit vector of B), ds (cell'// &
+               ' widths, code units), kappa (parallel conductivity, code units).'
           write(unit_diag,'(a)',advance='no') '# it time dt dt_courant'
           do idims = 1, ndim
             write(unit_diag,'(a,i0)',advance='no') ' x_courant', idims
@@ -230,6 +240,9 @@ contains
             write(unit_diag,'(3(a,i0))',advance='no') ' dt_expl', iterm, ' s', iterm, ' capped', iterm
             do idims = 1, ndim
               write(unit_diag,'(2(a,i0))',advance='no') ' x_expl', iterm, '_', idims
+            end do
+            do icell = 1, ndt_diag_cell
+              write(unit_diag,'(1x,a,a,i0)',advance='no') trim(cell_names(icell)), '_', iterm
             end do
           end do
           write(unit_diag,'(a)') ''
@@ -245,6 +258,9 @@ contains
                merge(1, 0, capped(iterm))
           do idims = 1, ndim
             write(unit_diag,'(1x,es16.8)',advance='no') x_expl(idims,iterm)
+          end do
+          do icell = 1, ndt_diag_cell
+            write(unit_diag,'(1x,es16.8)',advance='no') cell_expl(icell,iterm)
           end do
         end do
         write(unit_diag,'(a)') ''

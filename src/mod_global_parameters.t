@@ -271,6 +271,17 @@ module mod_global_parameters
   !> term's explicit dt and cycle count) to <basename>dt_diag.log every step.
   logical :: dt_diagnose = .false.
 
+  !> dt_diagnose: the cell that limits the explicit dt of a parabolic term in the
+  !> block just examined, written by that term's dt routine (only thermal conduction
+  !> so far) and read by set_dt_sts_ncycles. It lives here so that the two modules
+  !> need not use each other. Layout: 1 limiting direction; 2-4 cell position;
+  !> 5-7 explicit dt of each direction in the block (before /ndim and sts_dtpar);
+  !> 8 T [K]; 9 rho [g cm^-3], times the R factor if any; 10-12 unit vector of B;
+  !> 13-15 cell widths ds [code units]; 16 parallel conductivity [code units].
+  !> Unused dimensions hold 0 (dt: 1e99).
+  integer, parameter :: ndt_diag_cell = 16
+  double precision :: dt_diag_cell(ndt_diag_cell) = 0.0d0
+
   !> Cost-weighted automatic load balancer toggle (off by default).
   !> When .true., the SFC partitioner cuts on cumulative measured per-block
   !> cost rather than on equal block counts.
