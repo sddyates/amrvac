@@ -11,22 +11,35 @@ contains
     use mod_global_parameters
     use mod_physics
     use mod_usr_methods, only: usr_get_dt
-    use mod_supertimestepping, only: set_dt_sts_ncycles, is_sts_initialized, sourcetype_sts,sourcetype_sts_split
+    use mod_supertimestepping, only: set_dt_sts_ncycles, is_sts_initialized, sourcetype_sts,sourcetype_sts_split, &
+                                     sts_diag_values
     use mod_comm_lib, only: mpistop
-  
+
     integer :: iigrid, igrid, ncycle, ncycle2, ifile, idim
     double precision   :: dtnew, qdtnew, dtmin_mype, factor, dx^D, dxmin^D
     double precision   :: dtmax, dxmin, cmax_mype
     double precision   :: tco_mype, tco_global, Tmax_mype, T_peak
     double precision   :: trac_alfa, trac_dmax, trac_tau, T_bott
     integer, parameter :: niter_print = 2000
-  
+
+    ! dt_diagnose: each limit on dt, per block (set inside getdt_courant_and_phys),
+    ! per rank and global, with the cell that sets the Courant limit
+    double precision :: dtcour_blk, dtphys_blk, xcour_blk(1:ndim)
+    double precision :: dtcour_mype, dtphys_mype, dtusr_mype, xcour_mype(1:ndim)
+    double precision :: dtcour_g, dtphys_g, dtusr_g, xcour_g(1:ndim), dtout_g
+    double precision :: dt_before_sts
+    double precision :: pair_mype(2), pair_min(2)
+
+    dtcour_mype = bigdouble
+    dtphys_mype = bigdouble
+    dtusr_mype  = bigdouble
+    xcour_mype  = zero
     if (dtpar<=zero) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
       tco_mype    = zero
       Tmax_mype   = zero
-      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) REDUCTION(max:cmax_mype)
+      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D,dtcour_blk,dtphys_blk,xcour_blk) REDUCTION(min:dtmin_mype) REDUCTION(max:cmax_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
         dtnew=bigdouble
         dx^D=rnode(rpdx^D_,igrid);
@@ -38,13 +51,27 @@ contains
         call getdt_courant_and_phys(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x,&
              cmax_mype)
         dtnew=min(dtnew,qdtnew)
-  
+        if (dt_diagnose) then
+          !$OMP CRITICAL(dt_diag_courant)
+          if (dtcour_blk<dtcour_mype) then
+            dtcour_mype = dtcour_blk
+            xcour_mype  = xcour_blk
+          end if
+          dtphys_mype = min(dtphys_mype,dtphys_blk)
+          !$OMP END CRITICAL(dt_diag_courant)
+        end if
+
 !        call phys_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
 !        dtnew=min(dtnew,qdtnew)
-  
+
         if (associated(usr_get_dt)) then
            call usr_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
            dtnew          = min(dtnew,qdtnew)
+           if (dt_diagnose) then
+             !$OMP CRITICAL(dt_diag_usr)
+             dtusr_mype = min(dtusr_mype,qdtnew)
+             !$OMP END CRITICAL(dt_diag_usr)
+           end if
         end if
         dtmin_mype     = min(dtmin_mype,dtnew)
       end do
@@ -83,19 +110,35 @@ contains
     else
        dt=dtmin_mype
     end if
-  
+
+    if (dt_diagnose) then
+       ! The rank holding the cell that sets the Courant limit sends its position.
+       pair_mype(1) = dtcour_mype
+       pair_mype(2) = dble(mype)
+       call MPI_ALLREDUCE(pair_mype,pair_min,1,MPI_2DOUBLE_PRECISION,MPI_MINLOC,icomm,ierrmpi)
+       dtcour_g = pair_min(1)
+       xcour_g  = xcour_mype
+       call MPI_BCAST(xcour_g,ndim,MPI_DOUBLE_PRECISION,nint(pair_min(2)),icomm,ierrmpi)
+       call MPI_ALLREDUCE(dtphys_mype,dtphys_g,1,MPI_DOUBLE_PRECISION,MPI_MIN,icomm,ierrmpi)
+       call MPI_ALLREDUCE(dtusr_mype,dtusr_g,1,MPI_DOUBLE_PRECISION,MPI_MIN,icomm,ierrmpi)
+       dtout_g = bigdouble
+    end if
+
     if(any(dtsave(1:nfile)<bigdouble).or.any(tsave(isavet(1:nfile),1:nfile)<bigdouble))then
        dtmax = minval(ceiling(global_time/dtsave(1:nfile))*dtsave(1:nfile))-global_time
        do ifile=1,nfile
           dtmax = min(tsave(isavet(ifile),ifile)-global_time,dtmax)
        end do
-       if(dtmax > smalldouble)then 
+       if(dtmax > smalldouble)then
          dt=min(dt,dtmax)
+         if (dt_diagnose) dtout_g = dtmax
        else
          ! dtmax=0 means dtsave is divisible by global_time
          dt=min(dt,minval(dtsave(1:nfile)))
-       end if      
+         if (dt_diagnose) dtout_g = minval(dtsave(1:nfile))
+       end if
     end if
+    dt_before_sts = dt
   
     if(mype==0) then
       if(any(dtsave(1:nfile)<dt)) then
@@ -114,13 +157,14 @@ contains
           endif
         endif  
       else
-        if(set_dt_sts_ncycles(dt))then 
+        if(set_dt_sts_ncycles(dt))then
          if(mype==0 .and. mod(it-1, niter_print) .eq. 0) then
            write(*,*) 'Max number of STS cycles exceeded, reducing dt to',dt
          endif
         endif
       endif
     endif
+    if (dt_diagnose) call write_dt_diag()
   
     ! global Lax-Friedrich finite difference flux splitting needs fastest wave-speed
     ! so does GLM: 
@@ -151,7 +195,63 @@ contains
     end if 
   
     contains
-  
+
+      !> dt_diagnose: one row per call of setdt in <basename>dt_diag.log, written
+      !> by rank 0. 1e99 means that limit is not active.
+      subroutine write_dt_diag()
+        integer, parameter :: nmax_sts = 8
+        integer, save :: unit_diag
+        ! newunit gives negative unit numbers, so the unit cannot flag the first call
+        logical, save :: opened = .false.
+        integer :: nterms, iterm, idims, s_sts(nmax_sts)
+        double precision :: dt_expl(nmax_sts), x_expl(1:ndim,nmax_sts)
+        logical :: capped(nmax_sts)
+        character(len=1024) :: filename
+
+        call sts_diag_values(nmax_sts, nterms, dt_expl, s_sts, capped, x_expl)
+        if (mype /= 0) return
+
+        if (.not. opened) then
+          opened = .true.
+          filename = trim(base_filename)//'dt_diag.log'
+          open(newunit=unit_diag, file=trim(filename), status='replace', action='write')
+          write(unit_diag,'(a)') '# dt limits in code units; 1e99 = limit not active. dt_before_sts:'// &
+               ' min of Courant, phys, usr and the output time, after slowsteps.'
+          write(unit_diag,'(a)') '# STS term k: dt_expl (explicit parabolic limit, times sts_dtpar),'// &
+               ' s (cycles per STS application; with sourcetype_sts split, two applications'// &
+               ' of dt/2 per step), capped (1 if sts_ncycles lowered dt), x_expl (centre of'// &
+               ' the limiting block). x_courant: the cell that sets dt_courant.'
+          write(unit_diag,'(a)',advance='no') '# it time dt dt_courant'
+          do idims = 1, ndim
+            write(unit_diag,'(a,i0)',advance='no') ' x_courant', idims
+          end do
+          write(unit_diag,'(a)',advance='no') ' dt_phys dt_usr dt_output dt_before_sts'
+          do iterm = 1, nterms
+            write(unit_diag,'(3(a,i0))',advance='no') ' dt_expl', iterm, ' s', iterm, ' capped', iterm
+            do idims = 1, ndim
+              write(unit_diag,'(2(a,i0))',advance='no') ' x_expl', iterm, '_', idims
+            end do
+          end do
+          write(unit_diag,'(a)') ''
+        end if
+
+        write(unit_diag,'(i10,3(1x,es16.8))',advance='no') it, global_time, dt, dtcour_g
+        do idims = 1, ndim
+          write(unit_diag,'(1x,es16.8)',advance='no') xcour_g(idims)
+        end do
+        write(unit_diag,'(4(1x,es16.8))',advance='no') dtphys_g, dtusr_g, dtout_g, dt_before_sts
+        do iterm = 1, nterms
+          write(unit_diag,'(1x,es16.8,1x,i6,1x,i1)',advance='no') dt_expl(iterm), s_sts(iterm), &
+               merge(1, 0, capped(iterm))
+          do idims = 1, ndim
+            write(unit_diag,'(1x,es16.8)',advance='no') x_expl(idims,iterm)
+          end do
+        end do
+        write(unit_diag,'(a)') ''
+        flush(unit_diag)
+
+      end subroutine write_dt_diag
+
       !> compute CFL limited dt (for variable time stepping)
       subroutine getdt_courant_and_phys(w,ixI^L,ixO^L,dtnew,dx^D,x,cmax_mype)
         use mod_global_parameters
@@ -169,7 +269,8 @@ contains
         double precision :: dtnewphys
         integer :: idims
         integer :: hxO^L
-  
+        integer :: iloc(1:ndim), ixc^D
+
         dtnew=bigdouble
   
         ! local timestep dt has to be calculated in the 
@@ -268,9 +369,22 @@ contains
           if (courantmax>smalldouble) dtnew=min(dtnew,courantpar/courantmax)
         end select
 
+        if (dt_diagnose) then
+          ! dtnew holds only the Courant limit here. With maxsum the cell is the one
+          ! with the largest summed c/ds; otherwise the block centre stands for it.
+          dtcour_blk = dtnew
+          if (type_courant == type_maxsum) then
+            iloc = maxloc(cmaxtot(ixO^S))
+            ^D&ixc^D=ixOmin^D-1+iloc(^D);
+          else
+            ^D&ixc^D=(ixOmin^D+ixOmax^D)/2;
+          end if
+          xcour_blk(1:ndim) = x(ixc^D,1:ndim)
+        end if
 
        call phys_get_dt(wprim,ixI^L,ixO^L,dtnewphys,dx^D,x)
        dtnew=min(dtnew,dtnewphys)
+       if (dt_diagnose) dtphys_blk = dtnewphys
 
       end subroutine getdt_courant_and_phys
   end subroutine setdt

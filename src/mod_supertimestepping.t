@@ -34,6 +34,7 @@ module mod_supertimestepping
   public :: add_sts_method,set_conversion_methods_to_head,set_error_handling_to_head
   public :: sts_add_source
   public :: set_dt_sts_ncycles
+  public :: sts_diag_values
   !> Counts STS applications (one per term per call of sts_add_source), so a term can
   !> tell the first stage of an application from the later ones
   integer, public :: sts_app_id = 0
@@ -125,6 +126,10 @@ module mod_supertimestepping
 
     double precision :: dt_expl
     integer, public :: s
+    !> For dt_diagnose: whether sts_ncycles lowered dt at the last setdt, and
+    !> the centre of the block that set dt_expl
+    logical :: dt_capped = .false.
+    double precision :: x_expl(1:^ND) = 0.0d0
 
     !>types used for send/recv ghosts, see mod_ghostcells_update
     integer, dimension(-1:1^D&) :: type_send_srl_sts_1, type_recv_srl_sts_1
@@ -378,8 +383,11 @@ contains
     double precision :: my_dt1
     logical :: dt_modified, dt_modified1, dt_modified2
 
-    double precision :: dtnew,dtmin_mype
+    double precision :: dtnew,dtmin_mype,dtblock
     double precision    :: dx^D, ss
+    ! dt_diagnose: the centre of this rank's limiting block, and (dt, rank)
+    ! pairs for MPI_MINLOC
+    double precision :: xblock_mype(1:ndim), pair_mype(2), pair_min(2)
     integer:: iigrid, igrid, ncycles
     type(sts_term), pointer  :: temp,oldTemp
     nullify(oldTemp)
@@ -388,7 +396,8 @@ contains
     do while(associated(temp))
       dt_modified2 = .false.
       dtmin_mype=bigdouble
-      !$OMP PARALLEL DO PRIVATE(igrid,dx^D) REDUCTION(min:dtmin_mype)
+      xblock_mype=0.0d0
+      !$OMP PARALLEL DO PRIVATE(igrid,dx^D,dtblock) REDUCTION(min:dtmin_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
          ! maybe the following global variables are needed in get_dt!
          ! next few lines ensure correct usage of routines like divvector etc
@@ -396,7 +405,15 @@ contains
          block=>ps(igrid)
          ! end maybe the following global variables are needed in get_dt!!!!!!!
          dx^D=rnode(rpdx^D_,igrid);
-         dtmin_mype=min(dtmin_mype, sts_dtpar * temp%sts_getdt(ps(igrid)%w,ixG^LL,ixM^LL,dx^D,ps(igrid)%x))
+         dtblock=sts_dtpar * temp%sts_getdt(ps(igrid)%w,ixG^LL,ixM^LL,dx^D,ps(igrid)%x)
+         ! The location is only kept for the diagnostic; the comparison is
+         ! made before the min so that it sees the old minimum.
+         if(dt_diagnose .and. dtblock<dtmin_mype) then
+           !$OMP CRITICAL(sts_diag_loc)
+           ^D&xblock_mype(^D)=0.5d0*(rnode(rpxmin^D_,igrid)+rnode(rpxmax^D_,igrid));
+           !$OMP END CRITICAL(sts_diag_loc)
+         end if
+         dtmin_mype=min(dtmin_mype, dtblock)
       end do
       !$OMP END PARALLEL DO
       call MPI_ALLREDUCE(dtmin_mype,dtnew,1,MPI_DOUBLE_PRECISION,MPI_MIN,icomm,ierrmpi)
@@ -404,7 +421,16 @@ contains
 
       !print*, "NCYCLES ", temp%s, dt_modified2, my_dt, dtnew
       temp%dt_expl = dtnew
- 
+      if(dt_diagnose) then
+        temp%dt_capped = dt_modified2
+        ! The rank that holds the limiting block sends its centre to all.
+        pair_mype(1) = dtmin_mype
+        pair_mype(2) = dble(mype)
+        call MPI_ALLREDUCE(pair_mype,pair_min,1,MPI_2DOUBLE_PRECISION,MPI_MINLOC,icomm,ierrmpi)
+        temp%x_expl = xblock_mype
+        call MPI_BCAST(temp%x_expl,ndim,MPI_DOUBLE_PRECISION,nint(pair_min(2)),icomm,ierrmpi)
+      end if
+
       ! Note that as for some term it may happen that the dt is modified: it may be reduced if the
       ! number of cycles is overpassed, the list has to be reiterated to update ncycles for previous 
       ! terms which did not modify dt TODO add pointer to previous and loop backward to update
@@ -426,6 +452,30 @@ contains
     end do
 
   end function set_dt_sts_ncycles
+
+  !> For dt_diagnose: the values set_dt_sts_ncycles stored for each STS term,
+  !> in the order the terms were added, up to nmax terms
+  subroutine sts_diag_values(nmax, nterms, dt_expl, s, capped, x_expl)
+    integer, intent(in) :: nmax
+    integer, intent(out) :: nterms
+    double precision, intent(out) :: dt_expl(nmax), x_expl(1:^ND,nmax)
+    integer, intent(out) :: s(nmax)
+    logical, intent(out) :: capped(nmax)
+    type(sts_term), pointer :: temp
+
+    nterms = 0
+    if(.not. is_sts_initialized()) return
+    temp => head_sts_terms
+    do while(associated(temp) .and. nterms < nmax)
+      nterms = nterms + 1
+      dt_expl(nterms) = temp%dt_expl
+      s(nterms) = temp%s
+      capped(nterms) = temp%dt_capped
+      x_expl(:,nterms) = temp%x_expl
+      temp => temp%next
+    end do
+
+  end subroutine sts_diag_values
 
   pure FUNCTION chev(j,nu,N)
     use mod_constants

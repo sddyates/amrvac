@@ -266,6 +266,11 @@ module mod_global_parameters
   !> to <basename>_rank_timing.log.
   logical :: lb_diagnose = .false.
 
+  !> Time-step diagnostic toggle (off by default). When .true., rank 0 writes
+  !> every limit on dt (Courant, physics, user, output time, and each STS
+  !> term's explicit dt and cycle count) to <basename>dt_diag.log every step.
+  logical :: dt_diagnose = .false.
+
   !> Cost-weighted automatic load balancer toggle (off by default).
   !> When .true., the SFC partitioner cuts on cumulative measured per-block
   !> cost rather than on equal block counts.
