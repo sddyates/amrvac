@@ -86,6 +86,9 @@ module mod_physics
   procedure(sub_small_values), pointer    :: phys_handle_small_values    => null()
   procedure(sub_get_ct_velocity), pointer :: phys_get_ct_velocity        => null()
   procedure(sub_update_faces), pointer    :: phys_update_faces           => null()
+  !> Constrained transport: a correction of the faces that needs every block, made
+  !> after all blocks of a stage are updated (E_r on a polar axis)
+  procedure(sub_ct_axis_correct), pointer :: phys_ct_axis_correct        => null()
   procedure(sub_face_to_center), pointer  :: phys_face_to_center         => null()
   procedure(sub_implicit_update), pointer :: phys_implicit_update        => null()
   procedure(sub_evaluate_implicit),pointer:: phys_evaluate_implicit      => null()
@@ -280,6 +283,12 @@ module mod_physics
        double precision, intent(in) :: qt     !< Current time
        type(state), target :: psa(max_blocks) !< Compute based on this state
      end subroutine sub_special_advance
+
+     !> Correct the faces of all blocks after the update of a stage
+     subroutine sub_ct_axis_correct(psb)
+       use mod_global_parameters
+       type(state), target :: psb(max_blocks) !< The state just updated
+     end subroutine sub_ct_axis_correct
 
      subroutine sub_get_dt(w, ixI^L, ixO^L, dtnew, dx^D, x)
        use mod_global_parameters

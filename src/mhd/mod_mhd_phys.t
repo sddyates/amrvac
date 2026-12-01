@@ -247,6 +247,21 @@ module mod_mhd_phys
   character(len=std_len), public, protected :: typedivbfix  = 'linde'
   !> Method type of constrained transport
   character(len=std_len), public, protected :: type_ct  = 'uct_contact'
+  !> Constrained transport, 3-D spherical grids with a polar axis: E_r on the edges along
+  !> the axis. The face on the axis has no area and is not updated, so unless E_r has one
+  !> value for every phi there, the update of the two phi faces of a cell beside the axis
+  !> changes its net flux. 'none': each edge keeps its own value (div B is not kept
+  !> there); 'zero': E_r = 0 on the axis; 'mean': E_r on the axis is its mean over phi,
+  !> weighted by each edge's share of the ring, as in Athena++ and MAS.
+  character(len=std_len), public, protected :: ct_axis_er = 'none'
+  !> ct_axis_er = 'mean': weighted sums of E_r (times dt and the edge length) and of the
+  !> weights over the edges of each pole (second index), by global radial cell; filled
+  !> while the faces are updated, block by block, and used once all blocks are done
+  double precision, allocatable :: ct_axis_sum(:,:), ct_axis_weight(:,:)
+  !> ct_axis_er = 'mean': lowest and highest AMR level of the blocks on each pole
+  integer :: ct_axis_lmin(2) = huge(1), ct_axis_lmax(2) = 0
+  !> ct_axis_er = 'mean': blocks whose axis edges were recorded this stage
+  logical, allocatable :: ct_axis_recorded(:)
   !> Update all equations due to divB cleaning
   character(len=std_len) ::    typedivbdiff = 'all'
   !> type of fluid for thermal conduction
@@ -325,7 +340,7 @@ contains
       mhd_eta, mhd_eta_hyper, mhd_etah, mhd_eta_ambi, mhd_glm_alpha, mhd_glm_extended, mhd_magnetofriction,&
       mhd_thermal_conduction, mhd_radiative_cooling, mhd_radiative_transfer, mhd_hall, mhd_ambipolar,&
       mhd_ambipolar_sts, mhd_gravity, mhd_rotating_frame,mhd_viscosity, typedivbfix, source_split_divb, divbdiff,&
-      typedivbdiff, type_ct, divbwave, &
+      typedivbdiff, type_ct, ct_axis_er, divbwave, &
       H_ion_fr, He_ion_fr, He_ion_fr2, SI_unit, B0field ,mhd_dump_full_vars,&
       B0field_forcefree, Bdip, Bquad, Boct, Busr, mhd_particles,&
       particles_eta, particles_etah,has_equi_rho_and_p,mhd_equi_thermal,&
@@ -898,6 +913,20 @@ contains
       end select
       phys_face_to_center => mhd_face_to_center
       phys_modify_wLR => mhd_modify_wLR
+      select case(ct_axis_er)
+      case('none')
+      case('zero', 'mean')
+        ! Only a 3-D spherical grid has edges along a polar axis that carry E_r.
+        if(ndim /= 3 .or. coordinate /= spherical) &
+          call mpistop("ct_axis_er 'zero' or 'mean' needs a 3-D spherical grid")
+        ! The face correction keeps the thermal energy by changing e with B^2/2;
+        ! the semi-relativistic energy also holds the electric field.
+        if(trim(ct_axis_er) == 'mean' .and. mhd_semirelativistic) &
+          call mpistop("ct_axis_er = 'mean' is not available with mhd_semirelativistic")
+        if(trim(ct_axis_er) == 'mean') phys_ct_axis_correct => mhd_ct_axis_correct
+      case default
+        call mpistop("ct_axis_er must be 'none', 'zero' or 'mean'")
+      end select
     else if(ndim>1) then
       phys_boundary_adjust => mhd_boundary_adjust
     end if
@@ -8319,6 +8348,9 @@ contains
     if(associated(usr_set_electric_field)) &
       call usr_set_electric_field(ixI^L,ixO^L,qt,qdt,fE,sCT)
 
+    ! E_r on a polar axis: after the user's changes, so that they enter the mean
+    if(trim(ct_axis_er) /= 'none') call mhd_ct_axis_edges(ixI^L,ixO^L,fE,s)
+
     circ(ixI^S,1:ndim)=zero
 
     ! Calculate circulation on each face
@@ -8570,6 +8602,9 @@ contains
     if(associated(usr_set_electric_field)) &
       call usr_set_electric_field(ixI^L,ixO^L,qt,qdt,fE,sCT)
 
+    ! E_r on a polar axis: after the user's changes, so that they enter the mean
+    if(trim(ct_axis_er) /= 'none') call mhd_ct_axis_edges(ixI^L,ixO^L,fE,s)
+
     circ(ixI^S,1:ndim)=zero
 
     ! Calculate circulation on each face
@@ -8734,6 +8769,9 @@ contains
     if(associated(usr_set_electric_field)) &
       call usr_set_electric_field(ixI^L,ixO^L,qt,qdt,fE,sCT)
 
+    ! E_r on a polar axis: after the user's changes, so that they enter the mean
+    if(trim(ct_axis_er) /= 'none') call mhd_ct_axis_edges(ixI^L,ixO^L,fE,s)
+
     circ(ixI^S,1:ndim)=zero
 
     ! Calculate circulation on each face: interal(fE dot dl)
@@ -8764,6 +8802,166 @@ contains
 
     end associate
   end subroutine mhd_update_faces_hll
+
+  !> E_r on the edges along a polar axis (ct_axis_er 'zero' or 'mean'), in the
+  !> circulations fE of one block before its faces are updated. With 'mean' the weighted
+  !> sum of the block's own edges is first recorded by global radial cell;
+  !> mhd_ct_axis_correct adds the mean once every block is done. The axis edges are then
+  !> set to 0 in both cases.
+  subroutine mhd_ct_axis_edges(ixI^L,ixO^L,fE,s)
+    use mod_global_parameters
+
+    integer, intent(in)             :: ixI^L, ixO^L
+    double precision, intent(inout) :: fE(ixI^S,sdim:3)
+    type(state)                     :: s
+    {^IFTHREED
+    integer          :: igrid, level, pole, j_axis, j_row, ix1, ix3, ir, nr_block
+    double precision :: weight
+    ! A block that spans both poles is recorded twice in one call, but once per stage
+    logical          :: marked
+
+    marked = .false.
+    igrid = s%igrid
+    level = node(plevel_,igrid)
+    nr_block = ixOmax1-ixOmin1+1
+    do pole = 1, 2
+      if(.not.poleB(pole,2)) cycle
+      ! fE(:,j,:,1) is E_r on the edges at the upper theta face of row j: the north axis
+      ! lies below the first row of a block, the south axis above its last.
+      if(pole == 1) then
+        if(node(pig2_,igrid) /= 1) cycle
+        j_axis = ixOmin2-1
+        j_row  = ixOmin2
+      else
+        if(node(pig2_,igrid) /= ng2(level)) cycle
+        j_axis = ixOmax2
+        j_row  = ixOmax2
+      end if
+
+      if(trim(ct_axis_er) == 'mean') then
+        !$OMP CRITICAL(ct_axis_record)
+        if(.not.allocated(ct_axis_sum)) call mhd_ct_axis_allocate()
+        ! The sums assume one call per block per stage, which a split update breaks.
+        if(.not.marked) then
+          if(ct_axis_recorded(igrid)) call mpistop( &
+            "ct_axis_er = 'mean': the axis of a block was recorded twice in a stage")
+          ct_axis_recorded(igrid) = .true.
+          marked = .true.
+        end if
+        ct_axis_lmin(pole) = min(ct_axis_lmin(pole), level)
+        ct_axis_lmax(pole) = max(ct_axis_lmax(pole), level)
+        do ix1 = ixOmin1, ixOmax1
+          ir = (node(pig1_,igrid)-1)*nr_block + ix1-ixOmin1+1
+          ! The block's own edges, one at the upper phi face of each cell; the edge below
+          ! its first cell belongs to its neighbour. The weight is the edge's share of the
+          ! ring, half of each cell beside it.
+          do ix3 = ixOmin3, ixOmax3
+            weight = half*(s%dx(ix1,j_row,ix3,3) + s%dx(ix1,j_row,ix3+1,3))
+            ct_axis_sum(ir,pole) = ct_axis_sum(ir,pole) + weight*fE(ix1,j_axis,ix3,1)
+            ct_axis_weight(ir,pole) = ct_axis_weight(ir,pole) + weight
+          end do
+        end do
+        !$OMP END CRITICAL(ct_axis_record)
+      end if
+
+      fE(:,j_axis,:,1) = zero
+    end do
+    }
+  end subroutine mhd_ct_axis_edges
+
+  !> ct_axis_er = 'mean': once the faces of every block have been updated with E_r = 0
+  !> on the axis (mhd_ct_axis_edges), add the weighted mean over phi of the recorded E_r
+  !> to the circulation of the phi faces of the row beside the axis, so that these faces
+  !> become what one value of E_r for the whole ring would have given. B_phi at the cell
+  !> centres of that row then follows from the faces, and e changes with B^2/2 so that
+  !> the thermal energy is kept.
+  subroutine mhd_ct_axis_correct(psb)
+    use mod_global_parameters
+
+    type(state), target :: psb(max_blocks)
+    {^IFTHREED
+    double precision, allocatable :: sums(:,:)
+    double precision :: E_mean, b_old, sign_axis
+    integer          :: lmin(2), lmax(2), nr, nr_block, iigrid, igrid, level, pole
+    integer          :: j_row, ix1, ix3, ir
+
+    if(.not.allocated(ct_axis_sum)) call mhd_ct_axis_allocate()
+    nr = size(ct_axis_sum,1)
+
+    ! One radial index per ring holds only if every block on a pole is at one level.
+    call MPI_ALLREDUCE(ct_axis_lmin,lmin,2,MPI_INTEGER,MPI_MIN,icomm,ierrmpi)
+    call MPI_ALLREDUCE(ct_axis_lmax,lmax,2,MPI_INTEGER,MPI_MAX,icomm,ierrmpi)
+    do pole = 1, 2
+      if(lmax(pole) > 0 .and. lmin(pole) /= lmax(pole)) call mpistop( &
+        "ct_axis_er = 'mean' needs every block on a pole at one AMR level")
+    end do
+
+    allocate(sums(nr,4))
+    sums(:,1:2) = ct_axis_sum
+    sums(:,3:4) = ct_axis_weight
+    call MPI_ALLREDUCE(MPI_IN_PLACE,sums,4*nr,MPI_DOUBLE_PRECISION,MPI_SUM,icomm,ierrmpi)
+
+    nr_block = ixMhi1-ixMlo1+1
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      if(.not.ct_axis_recorded(igrid)) cycle
+      level = node(plevel_,igrid)
+      do pole = 1, 2
+        if(.not.poleB(pole,2)) cycle
+        ! E_r on the axis enters the circulation of these faces with + at the north pole
+        ! and - at the south, and a face changes by minus its circulation over its area.
+        if(pole == 1) then
+          if(node(pig2_,igrid) /= 1) cycle
+          j_row = ixMlo2
+          sign_axis = -one
+        else
+          if(node(pig2_,igrid) /= ng2(level)) cycle
+          j_row = ixMhi2
+          sign_axis = one
+        end if
+        do ix1 = ixMlo1, ixMhi1
+          ir = (node(pig1_,igrid)-1)*nr_block + ix1-ixMlo1+1
+          if(sums(ir,pole+2) <= zero) cycle
+          E_mean = sums(ir,pole)/sums(ir,pole+2)
+          ! Every phi face of the row that the face update covers, the one shared with
+          ! the neighbour below the first cell included.
+          do ix3 = ixMlo3-1, ixMhi3
+            psb(igrid)%ws(ix1,j_row,ix3,3) = psb(igrid)%ws(ix1,j_row,ix3,3) &
+              + sign_axis*E_mean/psb(igrid)%surfaceC(ix1,j_row,ix3,3)
+          end do
+          ! B_phi at the cell centres as mhd_face_to_center forms it, and e with it.
+          do ix3 = ixMlo3, ixMhi3
+            b_old = psb(igrid)%w(ix1,j_row,ix3,b3_)
+            psb(igrid)%w(ix1,j_row,ix3,b3_) = half/psb(igrid)%surface(ix1,j_row,ix3,3) &
+              *(psb(igrid)%ws(ix1,j_row,ix3,3)*psb(igrid)%surfaceC(ix1,j_row,ix3,3) &
+              + psb(igrid)%ws(ix1,j_row,ix3-1,3)*psb(igrid)%surfaceC(ix1,j_row,ix3-1,3))
+            if(total_energy) psb(igrid)%w(ix1,j_row,ix3,e_) = psb(igrid)%w(ix1,j_row,ix3,e_) &
+              + half*(psb(igrid)%w(ix1,j_row,ix3,b3_)**2 - b_old**2)
+          end do
+        end do
+      end do
+    end do
+
+    ct_axis_sum = zero
+    ct_axis_weight = zero
+    ct_axis_recorded = .false.
+    ct_axis_lmin = huge(1)
+    ct_axis_lmax = 0
+    }
+  end subroutine mhd_ct_axis_correct
+
+  !> ct_axis_er = 'mean': storage for the sums over the axis, sized for the radial cells
+  !> of the whole grid at the finest level allowed.
+  subroutine mhd_ct_axis_allocate()
+    use mod_global_parameters
+
+    integer :: nr
+
+    nr = domain_nx1*2**(refine_max_level-1)
+    allocate(ct_axis_sum(nr,2), ct_axis_weight(nr,2), ct_axis_recorded(max_blocks))
+    ct_axis_sum = zero
+    ct_axis_weight = zero
+    ct_axis_recorded = .false.
+  end subroutine mhd_ct_axis_allocate
 
   !> calculate eta J at cell edges
   subroutine get_resistive_electric_field(ixI^L,ixO^L,wp,sCT,s,jce)
