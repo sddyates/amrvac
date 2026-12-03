@@ -27,6 +27,7 @@
 !>   ring_average_sts        chunk-scale conduction in super time stepping (default .true.)
 !>   ring_average_sts_limit  state for the conduction limit, 'mean' (default) or 'cell'
 !>   ring_average_afix       field-loop damping on the axis, eq. 14 (default 0.5)
+!>   ring_average_courant    the Courant step from the chunk width in phi (default .true.)
 module mod_ring_average
   use mod_global_parameters, only: std_len
   implicit none
@@ -41,6 +42,8 @@ module mod_ring_average
   logical, public          :: ring_average_sts = .true.
   character(len=std_len), public :: ring_average_sts_limit = 'mean'
   double precision, public :: ring_average_afix = 0.5d0
+  !> The Courant step from the chunk width in phi in the averaged rows (eq. 7 of the paper)
+  logical, public          :: ring_average_courant = .true.
 
   !> Dimension normal to the axis along which rows are counted, the phi dimension, and
   !> the dimension along the axis (0 if there is none, as in 2-D polar)
@@ -62,6 +65,7 @@ module mod_ring_average
   public :: ring_average_sums_add
   public :: ring_average_sums_end
   public :: ring_average_fluid
+  public :: ring_average_chunk_width
 
 contains
 
@@ -73,7 +77,7 @@ contains
 
     namelist /ring_average_list/ ring_average, ring_average_chunks, ring_average_rows, &
       ring_average_ring1, ring_average_energy, ring_average_fourier, ring_average_sts, &
-      ring_average_sts_limit, ring_average_afix
+      ring_average_sts_limit, ring_average_afix, ring_average_courant
 
     do n = 1, size(files)
        open(unitpar, file=trim(files(n)), status="old")
@@ -198,7 +202,8 @@ contains
       write(unitterm,'(a,a,a,l1,a,l1,a,a)') '   energy = ', trim(ring_average_energy), &
         ', fourier = ', ring_average_fourier, ', sts = ', ring_average_sts, &
         ', sts_limit = ', trim(ring_average_sts_limit)
-      write(unitterm,'(a,es10.3)') '   afix = ', ring_average_afix
+      write(unitterm,'(a,es10.3,a,l1)') '   afix = ', ring_average_afix, &
+        ', courant = ', ring_average_courant
       write(unitterm,'(a,i0,a,i0,a,i0)') '   axis normal to dimension ', ra_dim_row, &
         ', phi dimension ', ra_dim_phi, ', rows at most ', row_cap
       wide = .false.
@@ -534,7 +539,8 @@ contains
   !> (Zhang et al. eqs. 15-17): sum of Phi, of Phi cos(phi) and of Phi sin(phi), for the
   !> radial faces (quantities 1-3, by global face index along r) and the theta faces
   !> away from the pole (4-6, by global cell index along r) of each row. Each face is
-  !> counted by one block: an interior radial face by the block below it.
+  !> counted by one block: a radial face by the block below it, the domain's lower face
+  !> by the block above it.
   subroutine ring_average_field_sums(psb)
     use mod_global_parameters
 
@@ -555,6 +561,11 @@ contains
           if(pole == 2) jf = j - 1
           do k = ixMlo3, ixMhi3
             phi = psb(igrid)%x(ixMlo1,j,k,3)
+            ! The domain's lower radial face, counted by the block above it
+            if(node(pig1_,igrid) == 1) then
+              flux = psb(igrid)%ws(ixMlo1-1,j,k,1)*psb(igrid)%surfaceC(ixMlo1-1,j,k,1)
+              ra_sum(0,m,pole,1:3) = ra_sum(0,m,pole,1:3) + flux*[1.d0, cos(phi), sin(phi)]
+            end if
             do i = ixMlo1, ixMhi1
               g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
               flux = psb(igrid)%ws(i,j,k,1)*psb(igrid)%surfaceC(i,j,k,1)
@@ -578,9 +589,10 @@ contains
   !> electric field on its edges (eqs. 5-6), which also changes the phi faces of the
   !> cells on either side, so that div B is kept cell by cell. The sum vanishes at the
   !> edge of every chunk, so the phi faces on the block's edges, shared with its
-  !> neighbours, do not change. Radial faces on the domain boundary are not averaged:
-  !> their flux is a boundary condition. The cell-centred field of the rows whose faces
-  !> changed follows from the faces.
+  !> neighbours, do not change. Radial faces on the domain boundary are averaged too: a
+  !> setup that holds the field there (zero tangential E on the boundary edges) then
+  !> holds its averaged value. The cell-centred field of the rows whose faces changed
+  !> follows from the faces.
   subroutine ring_average_field_block(igrid, s)
     use mod_global_parameters
     use mod_physics, only: phys_face_to_center
@@ -599,12 +611,11 @@ contains
     n_ring = dble(ng3(level)*block_nx3)
     dflux_r = 0.d0
     dflux_t = 0.d0
-    ! Radial faces from the block's lower face to its upper one, less those on the
-    ! domain boundary
+    ! Radial faces from the block's lower face to its upper one, those on the domain
+    ! boundary included: left alone, they would still evolve at the scale of single cells
+    ! in phi, which is unstable under the Courant step from the chunk width.
     ilo = ixMlo1 - 1
-    if(node(pig1_,igrid) == 1) ilo = ixMlo1
     ihi = ixMhi1
-    if(node(pig1_,igrid) == ng1(level)) ihi = ixMhi1 - 1
 
     do pole = 1, 2
       if(.not.ring_average_block_on_pole(igrid, pole)) cycle
@@ -698,5 +709,35 @@ contains
     end subroutine chunk_mean
     }
   end subroutine ring_average_field_block
+
+  !> Multiply the widths ds of a block's cells in phi by the cells per chunk in the
+  !> averaged rows, which then act as one cell: for the Courant step and the conduction
+  !> limit. Cells outside the averaged rows, and blocks off the poles, keep ds.
+  subroutine ring_average_chunk_width(igrid, ixI^L, ds)
+    use mod_global_parameters
+
+    integer, intent(in)             :: igrid, ixI^L
+    double precision, intent(inout) :: ds(ixI^S)
+    integer :: level, nrows, pole, m, ix^D, ixv(ndim), lo(ndim), hi(ndim)
+
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    if(nrows == 0) return
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        ^D&ixv(^D)=ix^D;
+        if(pole == 1) then
+          m = ixv(ra_dim_row) - lo(ra_dim_row) + 1
+        else
+          m = hi(ra_dim_row) - ixv(ra_dim_row) + 1
+        end if
+        if(m <= nrows) ds(ix^D) = ds(ix^D)*dble(ra_csize(m, level))
+      {end do\}
+    end do
+
+  end subroutine ring_average_chunk_width
 
 end module mod_ring_average
