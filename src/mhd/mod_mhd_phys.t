@@ -923,7 +923,10 @@ contains
         ! the semi-relativistic energy also holds the electric field.
         if(trim(ct_axis_er) == 'mean' .and. mhd_semirelativistic) &
           call mpistop("ct_axis_er = 'mean' is not available with mhd_semirelativistic")
-        if(trim(ct_axis_er) == 'mean') phys_ct_axis_correct => mhd_ct_axis_correct
+        if(trim(ct_axis_er) == 'mean') then
+          phys_ct_axis_correct => mhd_ct_axis_correct
+          phys_ct_axis_faces => mhd_ct_axis_faces
+        end if
       case default
         call mpistop("ct_axis_er must be 'none', 'zero' or 'mean'")
       end select
@@ -8862,12 +8865,47 @@ contains
           end do
         end do
         !$OMP END CRITICAL(ct_axis_record)
+        ! E_phi on the axis edges: their length is 0 at theta = 0 but about 1e-16 at
+        ! theta = pi, where it would update the face on the axis as a face of that area;
+        ! mhd_ct_axis_faces sets that face instead.
+        fE(:,j_axis,:,3) = zero
       end if
 
       fE(:,j_axis,:,1) = zero
     end do
     }
   end subroutine mhd_ct_axis_edges
+
+  !> ct_axis_er = 'mean': B_theta on the faces on a polar axis. Such a face has no area,
+  !> so the face update never sets it (exactly 0 at theta = 0), yet mhd_modify_wLR gives
+  !> its value to both Riemann states there as their normal field, from which the scheme
+  !> forms E_r on the axis edges. After each ghost-cell fill it is set to the mean of the
+  !> ghost face and the first face inside the block, as Athena++ does
+  !> (PolarFieldBoundaryAverage). Across the pole the ghost face holds the face of the
+  !> block pi away in phi, with the sign of B_theta flipped ('pole' boundary).
+  subroutine mhd_ct_axis_faces(igrid,psb)
+    use mod_global_parameters
+
+    integer, intent(in) :: igrid
+    type(state), target :: psb(max_blocks)
+    {^IFTHREED
+    integer :: level, j_axis
+
+    level = node(plevel_,igrid)
+    if(poleB(1,2) .and. node(pig2_,igrid) == 1) then
+      j_axis = ixMlo2-1
+      psb(igrid)%ws(ixGlo1:ixGhi1,j_axis,ixGlo3:ixGhi3,2) = half &
+        *(psb(igrid)%ws(ixGlo1:ixGhi1,j_axis-1,ixGlo3:ixGhi3,2) &
+        + psb(igrid)%ws(ixGlo1:ixGhi1,j_axis+1,ixGlo3:ixGhi3,2))
+    end if
+    if(poleB(2,2) .and. node(pig2_,igrid) == ng2(level)) then
+      j_axis = ixMhi2
+      psb(igrid)%ws(ixGlo1:ixGhi1,j_axis,ixGlo3:ixGhi3,2) = half &
+        *(psb(igrid)%ws(ixGlo1:ixGhi1,j_axis-1,ixGlo3:ixGhi3,2) &
+        + psb(igrid)%ws(ixGlo1:ixGhi1,j_axis+1,ixGlo3:ixGhi3,2))
+    end if
+    }
+  end subroutine mhd_ct_axis_faces
 
   !> ct_axis_er = 'mean': once the faces of every block have been updated with E_r = 0
   !> on the axis (mhd_ct_axis_edges), add the weighted mean over phi of the recorded E_r

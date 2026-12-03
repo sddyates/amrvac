@@ -1119,7 +1119,11 @@ sets it to its mean over phi, each edge weighted by its share of the ring, as At
 and MAS do. 'zero' and 'mean' both keep div B to round-off; 'mean' keeps the part of E_r
 that a field and a flow crossing the axis carry, which 'zero' drops. 'mean' needs all
 the blocks on a pole at one AMR level, and after the faces it corrects it changes the
-total energy with B^2/2 so that the thermal energy is kept.
+total energy with B^2/2 so that the thermal energy is kept. With 'mean', B_theta on the
+face on the axis, which gives the Riemann states there their normal field, is also set
+after each ghost-cell fill to the mean of the ghost face and the first face inside the
+block, as Athena++ does; otherwise it stays 0 at theta = 0 and the E_r computed on the
+axis lacks v_phi B_theta. E_phi on the axis edges, which have no length, is set to 0.
 
 In cell-center based magnetic fields, sources proportionate to the numerical monopole
 errors can be added, in a source-split way, to momemtum, energy, and induction equation 

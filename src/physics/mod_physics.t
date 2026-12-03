@@ -89,6 +89,9 @@ module mod_physics
   !> Constrained transport: a correction of the faces that needs every block, made
   !> after all blocks of a stage are updated (E_r on a polar axis)
   procedure(sub_ct_axis_correct), pointer :: phys_ct_axis_correct        => null()
+  !> Constrained transport: set the faces on a polar axis, which have no area, after
+  !> each ghost-cell fill
+  procedure(sub_boundary_adjust), pointer :: phys_ct_axis_faces          => null()
   procedure(sub_face_to_center), pointer  :: phys_face_to_center         => null()
   procedure(sub_implicit_update), pointer :: phys_implicit_update        => null()
   procedure(sub_evaluate_implicit),pointer:: phys_evaluate_implicit      => null()

@@ -620,6 +620,15 @@ contains
       !$OMP END PARALLEL DO
     end if
 
+    ! the faces on a polar axis take their value from the ghost faces just filled
+    if(stagger_grid.and.associated(phys_ct_axis_faces)) then
+      !$OMP PARALLEL DO SCHEDULE(dynamic) PRIVATE(igrid)
+      do iigrid=1,igridstail; igrid=igrids(iigrid);
+        call phys_ct_axis_faces(igrid,psb)
+      end do
+      !$OMP END PARALLEL DO
+    end if
+
     ! EoS work in the boundary conditions and level-jump conversions is counted under the EoS
     time_bc=time_bc+timer_close(tbc)
 
