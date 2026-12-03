@@ -287,7 +287,7 @@ contains
          logflag,tfixgrid,itfixgrid,ditregrid, &
          lb_diagnose,lb_automatic,lb_interval,lb_alpha,lb_max_block_ratio
     namelist /paramlist/  courantpar, dtpar, dtdiffpar, &
-         typecourant, slowsteps
+         typecourant, slowsteps, dt_diagnose
 
     namelist /emissionlist/ filename_euv,wavelength,&
           filename_sxr,emin_sxr,emax_sxr,&
