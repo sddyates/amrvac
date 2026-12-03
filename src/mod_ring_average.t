@@ -60,6 +60,7 @@ module mod_ring_average
   public :: ring_average_sums_begin
   public :: ring_average_sums_add
   public :: ring_average_sums_end
+  public :: ring_average_fluid
 
 contains
 
@@ -319,5 +320,165 @@ contains
       icomm, ierrmpi)
 
   end subroutine ring_average_sums_end
+
+  !> Average the fluid over every chunk of the blocks on a pole: called after each stage,
+  !> before the ghost cells are filled, and once before the main loop. Every flux
+  !> variable is averaged by volume, except the energy and, under CT (stagger_grid), the
+  !> magnetic field, which the faces carry. The pressure is then made uniform over the
+  !> chunk while each cell keeps its own magnetic energy: with
+  !> ring_average_energy = 'total' its value keeps the sum of V e of the chunk, with
+  !> 'pressure' it is the volume mean of p.
+  subroutine ring_average_fluid(psb)
+    use mod_global_parameters
+
+    type(state), target :: psb(max_blocks)
+    integer             :: iigrid, igrid
+
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      if(ra_rows(node(plevel_,igrid)) == 0) cycle
+      if(.not.(ring_average_block_on_pole(igrid, 1) .or. &
+               ring_average_block_on_pole(igrid, 2))) cycle
+      block => psb(igrid)
+      call ring_average_fluid_block(igrid, psb(igrid))
+    end do
+
+  end subroutine ring_average_fluid
+
+  !> The fluid average of one block on a pole.
+  subroutine ring_average_fluid_block(igrid, s)
+    use mod_global_parameters
+    use mod_physics, only: phys_to_primitive, phys_to_conserved
+    use mod_variables, only: iw_e, iw_mag
+    use mod_comm_lib, only: mpistop
+
+    integer, intent(in) :: igrid
+    type(state)         :: s
+    double precision    :: wprim(ixG^T,1:nw), wt(ixG^T,1:nw)
+    double precision    :: e1(ixG^T), e2(ixG^T), e3(ixG^T), slope(ixG^T), e0(ixG^T)
+    double precision, allocatable :: sum_v(:), sum_w(:,:), sum_p(:), sum_e(:), &
+      sum_e0(:), sum_slope(:)
+    integer             :: chunk(ixG^T)
+    logical             :: averaged(nw)
+    integer :: level, nrows, pole, m, nc, n_along, n_chunks, c, iw, ix^D
+    integer :: ixv(ndim), lo(ndim), hi(ndim), bnx(ndim)
+    double precision :: e_trial, p_chunk
+
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    ^D&bnx(^D)=block_nx^D;
+    n_along = 1
+    if(ra_dim_along > 0) n_along = bnx(ra_dim_along)
+
+    ! The chunk of each cell, numbered from 1 by pole, row, index along the axis and
+    ! position in phi; 0 outside the averaged rows.
+    chunk = 0
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        ^D&ixv(^D)=ix^D;
+        if(pole == 1) then
+          m = ixv(ra_dim_row) - lo(ra_dim_row) + 1
+        else
+          m = hi(ra_dim_row) - ixv(ra_dim_row) + 1
+        end if
+        if(m > nrows) cycle
+        nc = ra_csize(m, level)
+        c = (ixv(ra_dim_phi) - lo(ra_dim_phi))/nc
+        if(ra_dim_along > 0) c = c + bnx(ra_dim_phi)*(ixv(ra_dim_along) - lo(ra_dim_along))
+        c = c + bnx(ra_dim_phi)*n_along*((m-1) + nrows*(pole-1))
+        chunk(ix^D) = c + 1
+      {end do\}
+    end do
+    n_chunks = 2*nrows*n_along*bnx(ra_dim_phi)
+
+    averaged(1:nw) = .false.
+    averaged(1:nwflux) = .true.
+    if(iw_e > 0) averaged(iw_e) = .false.
+    if(stagger_grid) averaged(iw_mag(:)) = .false.
+
+    allocate(sum_v(n_chunks), sum_w(n_chunks,nw), sum_p(n_chunks), sum_e(n_chunks), &
+      sum_e0(n_chunks), sum_slope(n_chunks))
+    sum_v = 0.d0
+    sum_w = 0.d0
+    sum_p = 0.d0
+    sum_e = 0.d0
+
+    ! The pressure before averaging, for 'pressure'
+    if(iw_e > 0) then
+      wprim(ixG^T,1:nw) = s%w(ixG^T,1:nw)
+      call phys_to_primitive(ixG^LL, ixM^LL, wprim, s%x)
+    end if
+
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      sum_v(c) = sum_v(c) + s%dvolume(ix^D)
+      do iw = 1, nwflux
+        if(averaged(iw)) sum_w(c,iw) = sum_w(c,iw) + s%dvolume(ix^D)*s%w(ix^D,iw)
+      end do
+      if(iw_e > 0) then
+        sum_p(c) = sum_p(c) + s%dvolume(ix^D)*wprim(ix^D,iw_e)
+        sum_e(c) = sum_e(c) + s%dvolume(ix^D)*s%w(ix^D,iw_e)
+      end if
+    {end do\}
+
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      do iw = 1, nwflux
+        if(averaged(iw)) s%w(ix^D,iw) = sum_w(c,iw)/sum_v(c)
+      end do
+    {end do\}
+    if(iw_e <= 0) return
+
+    ! The energy of each cell as a function of its pressure, e = e0 + slope p, from the
+    ! physics module's own conversion of the averaged state. The conversion to primitive
+    ! is given an energy large enough that its pressure is positive; that pressure is
+    ! then replaced.
+    wt(ixG^T,1:nw) = s%w(ixG^T,1:nw)
+    e_trial = 4.d0*maxval(abs(s%w(ixM^T,iw_e))) + 1.d0
+    where(chunk(ixG^T) > 0) wt(ixG^T,iw_e) = e_trial
+    call phys_to_primitive(ixG^LL, ixM^LL, wt, s%x)
+    wt(ixG^T,iw_e) = 1.d0
+    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
+    e1(ixG^T) = wprim(ixG^T,iw_e)
+    wt(ixG^T,iw_e) = 2.d0
+    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
+    e2(ixG^T) = wprim(ixG^T,iw_e)
+    wt(ixG^T,iw_e) = 3.d0
+    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
+    e3(ixG^T) = wprim(ixG^T,iw_e)
+    slope(ixG^T) = e2(ixG^T) - e1(ixG^T)
+    e0(ixG^T) = e1(ixG^T) - slope(ixG^T)
+    if(any(chunk(ixM^T) > 0 .and. abs(e3(ixM^T) - e2(ixM^T) - slope(ixM^T)) &
+      > 1.d-10*abs(slope(ixM^T)))) call mpistop( &
+      "ring_average: the energy is not linear in the pressure (equation of state)")
+
+    sum_e0 = 0.d0
+    sum_slope = 0.d0
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      sum_e0(c) = sum_e0(c) + s%dvolume(ix^D)*e0(ix^D)
+      sum_slope(c) = sum_slope(c) + s%dvolume(ix^D)*slope(ix^D)
+    {end do\}
+
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      if(trim(ring_average_energy) == 'total') then
+        p_chunk = (sum_e(c) - sum_e0(c))/sum_slope(c)
+      else
+        p_chunk = sum_p(c)/sum_v(c)
+      end if
+      s%w(ix^D,iw_e) = e0(ix^D) + slope(ix^D)*p_chunk
+    {end do\}
+
+  end subroutine ring_average_fluid_block
 
 end module mod_ring_average

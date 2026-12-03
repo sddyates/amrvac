@@ -41,6 +41,7 @@ amrvac.o: mod_input_output_helper.mod
 amrvac.o: mod_multigrid_coupling.mod
 amrvac.o: mod_particles.mod
 amrvac.o: mod_physics.mod
+amrvac.o: mod_ring_average.mod
 amrvac.o: mod_rt_sc_slab.mod
 amrvac.o: mod_selectgrids.mod
 amrvac.o: mod_timing.mod
@@ -57,6 +58,7 @@ mod_advance.o: mod_global_parameters.mod
 mod_advance.o: mod_particles.mod
 mod_advance.o: mod_physics.mod
 mod_advance.o: mod_radiative_cooling.mod
+mod_advance.o: mod_ring_average.mod
 mod_advance.o: mod_source.mod
 mod_advance.o: mod_supertimestepping.mod
 mod_advance.o: mod_tvd.mod
@@ -740,6 +742,8 @@ mod_rho_roe.o: mod_rho_phys.mod
 mod_ring_average.o: mod_comm_lib.mod
 mod_ring_average.o: mod_geometry.mod
 mod_ring_average.o: mod_global_parameters.mod
+mod_ring_average.o: mod_physics.mod
+mod_ring_average.o: mod_variables.mod
 mod_rotating_frame.o: mod_comm_lib.mod
 mod_rotating_frame.o: mod_geometry.mod
 mod_rotating_frame.o: mod_global_parameters.mod
