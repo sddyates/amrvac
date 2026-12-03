@@ -812,6 +812,9 @@ contains
     !$OMP END PARALLEL DO
     if (lb_diagnose) lb_compute_accum = lb_compute_accum + (MPI_WTIME() - lb_t0_advect1)
 
+    ! CT corrections that need every block, before fluxes are fixed and ghost cells filled
+    if(associated(phys_ct_axis_correct)) call phys_ct_axis_correct(psb)
+
     ! opedit: Send flux for all grids, expects sends for all
     ! nsend_fc(^D), set in connectivity.t.
 

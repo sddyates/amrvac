@@ -1030,6 +1030,7 @@ sharp discontinuities. It is normally inactive with a default value -1.
      mhd_hd_mom_conserve_fix= F | T
      typedivbfix= 'linde'|'ct'|'glm'|'powel'|'lindejanhunen'|'lindepowel'|'lindeglm'|'multigrid'|'none'
      type_ct='uct_contact'|'uct_hll'|'average'
+     ct_axis_er= 'none' | 'zero' | 'mean'
      source_split_divb= F | T
      boundary_divbfix= 2*ndim logicals, all false by default
      divbdiff= 0.8d0 between 0 and 2
@@ -1107,6 +1108,22 @@ is given at corresponding cell edges, see examples: **tests/mhd/solar_atmosphere
 Note that when using AMR, the div B preserving prolongation for CT requires even
 number of ghost cell layers and odd number of ghost layers for some slope limiters, e.g.
  mp5, is added by one to become even.
+
+On a 3-D spherical grid that includes a polar axis (`'pole'` boundaries in theta), the
+face of a cell on the axis has no area and is not updated, and the electric field E_r on
+the edges along the axis bounds both phi faces of every cell beside it. Unless E_r has one
+value there for all phi, the update of those faces changes the net flux of the cell, so
+div B is not kept beside the axis. **ct_axis_er** chooses that value: **'none'** (default)
+keeps the value computed on each edge; **'zero'** sets E_r = 0 on the axis; **'mean'**
+sets it to its mean over phi, each edge weighted by its share of the ring, as Athena++
+and MAS do. 'zero' and 'mean' both keep div B to round-off; 'mean' keeps the part of E_r
+that a field and a flow crossing the axis carry, which 'zero' drops. 'mean' needs all
+the blocks on a pole at one AMR level, and after the faces it corrects it changes the
+total energy with B^2/2 so that the thermal energy is kept. With 'mean', B_theta on the
+face on the axis, which gives the Riemann states there their normal field, is also set
+after each ghost-cell fill to the mean of the ghost face and the first face inside the
+block, as Athena++ does; otherwise it stays 0 at theta = 0 and the E_r computed on the
+axis lacks v_phi B_theta. E_phi on the axis edges, which have no length, is set to 0.
 
 In cell-center based magnetic fields, sources proportionate to the numerical monopole
 errors can be added, in a source-split way, to momemtum, energy, and induction equation 
