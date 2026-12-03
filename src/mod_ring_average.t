@@ -1,0 +1,323 @@
+!> Ring average beside a polar axis (Zhang et al. 2019, J. Comput. Phys. 376, 276,
+!> doi:10.1016/j.jcp.2018.08.020).
+!>
+!> Near a polar axis the cells are narrow in phi. The ring average replaces the cells of
+!> each row beside the axis by chunks of N_c cells in phi, so that the time-step limits
+!> can be set by the chunk width N_c*ds_phi instead of the cell width.
+!>
+!> Chunks never cross a block: N_c divides the block's size in phi, so the averaging
+!> needs no communication. Rows count from each pole and stop one short of the block's
+!> size normal to the axis, so every face the averaging touches lies inside the block
+!> on the pole.
+!>
+!> Geometry: the axis is found from poleB. Spherical runs have theta = 0 or pi (dimension
+!> 2); polar and cylindrical runs have r = 0 (dimension 1). Phi must be a resolved
+!> dimension.
+!>
+!> Parameters, in &ring_average_list:
+!>   ring_average            master switch (default .false.)
+!>   ring_average_chunks     'auto' (default): Zhang et al. eq. 8, the largest divisor N_c
+!>                           of the block's phi size with (2m-1)*N_c*dphi/2 <= 1 in row m;
+!>                           'block': the block's phi size in ring_average_rows rows;
+!>                           'halving': ring_average_ring1 cells in row 1, halved each row
+!>   ring_average_rows       rows for 'block' (default 4)
+!>   ring_average_ring1      cells per chunk in row 1 for 'halving' (no default)
+!>   ring_average_energy     'total' (default) or 'pressure': what the fluid average keeps
+!>   ring_average_fourier    remove the m = 0, 1 parts of the fluxes first (default .true.)
+!>   ring_average_sts        chunk-scale conduction in super time stepping (default .true.)
+!>   ring_average_sts_limit  state for the conduction limit, 'mean' (default) or 'cell'
+!>   ring_average_afix       field-loop damping on the axis, eq. 14 (default 0.5)
+module mod_ring_average
+  use mod_global_parameters, only: std_len
+  implicit none
+  private
+
+  logical, public          :: ring_average = .false.
+  character(len=std_len), public :: ring_average_chunks = 'auto'
+  integer, public          :: ring_average_rows = 4
+  integer, public          :: ring_average_ring1 = 0
+  character(len=std_len), public :: ring_average_energy = 'total'
+  logical, public          :: ring_average_fourier = .true.
+  logical, public          :: ring_average_sts = .true.
+  character(len=std_len), public :: ring_average_sts_limit = 'mean'
+  double precision, public :: ring_average_afix = 0.5d0
+
+  !> Dimension normal to the axis along which rows are counted, the phi dimension, and
+  !> the dimension along the axis (0 if there is none, as in 2-D polar)
+  integer, public :: ra_dim_row = 0, ra_dim_phi = 0, ra_dim_along = 0
+  !> Cells per chunk by row from the pole and by AMR level; 1 beyond the averaged rows
+  integer, allocatable, public :: ra_csize(:,:)
+  !> Averaged rows by AMR level
+  integer, allocatable, public :: ra_rows(:)
+  !> Ring sums by global index along the axis, row, pole and quantity, after
+  !> ring_average_sums_end; and the AMR level of the blocks on the poles
+  double precision, allocatable, public :: ra_sum(:,:,:,:)
+  integer, public :: ra_pole_level = 0
+
+  public :: ring_average_init
+  public :: ring_average_block_on_pole
+  public :: ring_average_row_index
+  public :: ring_average_sums_begin
+  public :: ring_average_sums_add
+  public :: ring_average_sums_end
+
+contains
+
+  !> Read &ring_average_list from the par files.
+  subroutine ring_average_params_read(files)
+    use mod_global_parameters, only: unitpar
+    character(len=*), intent(in) :: files(:)
+    integer                      :: n
+
+    namelist /ring_average_list/ ring_average, ring_average_chunks, ring_average_rows, &
+      ring_average_ring1, ring_average_energy, ring_average_fourier, ring_average_sts, &
+      ring_average_sts_limit, ring_average_afix
+
+    do n = 1, size(files)
+       open(unitpar, file=trim(files(n)), status="old")
+       read(unitpar, ring_average_list, end=111)
+111    close(unitpar)
+    end do
+
+  end subroutine ring_average_params_read
+
+  !> Read the parameters, check them against the grid, build the layout of every AMR
+  !> level and print it. Called once the grid is known (initialize_amrvac).
+  subroutine ring_average_init()
+    use mod_global_parameters
+    use mod_geometry, only: coordinate, spherical, cylindrical
+    use mod_comm_lib, only: mpistop
+
+    integer          :: bnx(ndim), dnx(ndim), level, row_cap, m, nc
+    double precision :: xmin(ndim), xmax(ndim), dphi1, dphi, ratio
+    character(len=12) :: word
+    logical          :: wide
+
+    call ring_average_params_read(par_files)
+    if(.not.ring_average) return
+
+    ! The axis and the phi direction
+    if(phi_ < 1 .or. phi_ > ndim) call mpistop( &
+      "ring_average needs phi as a resolved dimension")
+    ra_dim_phi = phi_
+    if(any(poleB(:,2)) .and. coordinate == spherical) then
+      ra_dim_row = 2
+      ra_dim_along = 1
+    else if(poleB(1,1) .and. coordinate == cylindrical) then
+      ra_dim_row = 1
+      ra_dim_along = 0
+      if(ndim == 3) ra_dim_along = 6 - ra_dim_row - ra_dim_phi
+    else
+      call mpistop("ring_average needs a polar axis (a 'pole' boundary)")
+    end if
+
+    ^D&bnx(^D)=block_nx^D;
+    ^D&dnx(^D)=domain_nx^D;
+
+    ! With one block normal to the axis both poles of a spherical run would share it.
+    if(coordinate == spherical .and. dnx(ra_dim_row)/bnx(ra_dim_row) < 2) call mpistop( &
+      "ring_average needs at least two blocks in theta at the base level")
+    ! Rows stop one short of the block, so the outer face of the last row is inside it.
+    row_cap = bnx(ra_dim_row) - 1
+    if(row_cap < 1) call mpistop("ring_average needs blocks of at least 2 cells normal to the axis")
+    ! Eq. 8 is written for a uniform spacing normal to the axis.
+    if(stretched_dim(ra_dim_row) .and. trim(ring_average_chunks) == 'auto') call mpistop( &
+      "ring_average_chunks = 'auto' needs a uniform grid normal to the axis")
+
+    select case(trim(ring_average_energy))
+    case('total', 'pressure')
+    case default
+      call mpistop("ring_average_energy must be 'total' or 'pressure'")
+    end select
+    select case(trim(ring_average_sts_limit))
+    case('mean', 'cell')
+    case default
+      call mpistop("ring_average_sts_limit must be 'mean' or 'cell'")
+    end select
+    if(ring_average_afix < 0.d0) call mpistop("ring_average_afix must not be negative")
+
+    allocate(ra_csize(row_cap, refine_max_level), ra_rows(refine_max_level))
+    ra_csize = 1
+    ra_rows = 0
+    ^D&xmin(^D)=xprobmin^D;
+    ^D&xmax(^D)=xprobmax^D;
+    ! The cell width in phi at the base level, in radians
+    dphi1 = (xmax(ra_dim_phi) - xmin(ra_dim_phi))/dble(dnx(ra_dim_phi))
+
+    do level = 1, refine_max_level
+      dphi = dphi1/2.d0**(level-1)
+      select case(trim(ring_average_chunks))
+      case('auto')
+        do m = 1, row_cap
+          ! The largest divisor of the block's phi size within eq. 8
+          do nc = bnx(ra_dim_phi), 1, -1
+            if(mod(bnx(ra_dim_phi), nc) /= 0) cycle
+            if(dble(2*m-1)*dble(nc)*dphi/2.d0 <= 1.d0) exit
+          end do
+          if(nc < 2) exit
+          ra_csize(m, level) = nc
+        end do
+      case('block')
+        if(ring_average_rows < 1 .or. ring_average_rows > row_cap) then
+          write(word,'(i0)') row_cap
+          call mpistop("ring_average_rows must be from 1 to "//trim(word)// &
+            " (the block's cells normal to the axis less one)")
+        end if
+        ra_csize(1:ring_average_rows, level) = bnx(ra_dim_phi)
+      case('halving')
+        nc = ring_average_ring1
+        if(nc < 2 .or. iand(nc, nc-1) /= 0 .or. mod(bnx(ra_dim_phi), max(nc,1)) /= 0) &
+          call mpistop("ring_average_ring1 must be a power of 2, at least 2, that "// &
+          "divides the block's phi size")
+        do m = 1, row_cap
+          if(nc < 2) exit
+          ra_csize(m, level) = nc
+          nc = nc/2
+        end do
+      case default
+        call mpistop("ring_average_chunks must be 'auto', 'block' or 'halving'")
+      end select
+      ra_rows(level) = count(ra_csize(:, level) > 1)
+    end do
+
+    if(mype == 0) then
+      write(unitterm,'(a)') ' Ring average (&ring_average_list):'
+      write(unitterm,'(a,a,a,i0,a,i0)') '   chunks = ', trim(ring_average_chunks), &
+        ', rows = ', ring_average_rows, ', ring1 = ', ring_average_ring1
+      write(unitterm,'(a,a,a,l1,a,l1,a,a)') '   energy = ', trim(ring_average_energy), &
+        ', fourier = ', ring_average_fourier, ', sts = ', ring_average_sts, &
+        ', sts_limit = ', trim(ring_average_sts_limit)
+      write(unitterm,'(a,es10.3)') '   afix = ', ring_average_afix
+      write(unitterm,'(a,i0,a,i0,a,i0)') '   axis normal to dimension ', ra_dim_row, &
+        ', phi dimension ', ra_dim_phi, ', rows at most ', row_cap
+      wide = .false.
+      do level = 1, refine_max_level
+        dphi = dphi1/2.d0**(level-1)
+        write(unitterm,'(a,i0,a,i0,a,*(1x,i0))') '   level ', level, ': ', ra_rows(level), &
+          ' rows, cells per chunk', ra_csize(1:ra_rows(level), level)
+        write(unitterm,'(a,*(1x,f5.2))') '     eq. 8 ratio', &
+          (dble(2*m-1)*dble(ra_csize(m, level))*dphi/2.d0, m = 1, ra_rows(level))
+        do m = 1, ra_rows(level)
+          ratio = dble(2*m-1)*dble(ra_csize(m, level))*dphi/2.d0
+          if(ratio > 1.d0) wide = .true.
+        end do
+      end do
+      if(wide) write(unitterm,'(a)') '   warning: some chunks are wider in phi than '// &
+        'their cells are normal to the axis (eq. 8 ratio above 1)'
+    end if
+
+  end subroutine ring_average_init
+
+  !> Whether a block touches a pole: pole 1 is theta = 0 (spherical) or r = 0
+  !> (polar, cylindrical), pole 2 is theta = pi.
+  logical function ring_average_block_on_pole(igrid, pole)
+    use mod_global_parameters
+
+    integer, intent(in) :: igrid, pole
+    integer             :: ig(ndim), ngl(ndim), level
+
+    level = node(plevel_,igrid)
+    ^D&ig(^D)=node(pig^D_,igrid);
+    ^D&ngl(^D)=ng^D(level);
+    if(pole == 1) then
+      ring_average_block_on_pole = poleB(1,ra_dim_row) .and. ig(ra_dim_row) == 1
+    else
+      ring_average_block_on_pole = poleB(2,ra_dim_row) .and. ig(ra_dim_row) == ngl(ra_dim_row)
+    end if
+
+  end function ring_average_block_on_pole
+
+  !> Index normal to the axis of row m (1 beside the axis) of a block on a pole.
+  integer function ring_average_row_index(pole, m)
+    use mod_global_parameters
+
+    integer, intent(in) :: pole, m
+    integer             :: lo(ndim), hi(ndim)
+
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    if(pole == 1) then
+      ring_average_row_index = lo(ra_dim_row) + m - 1
+    else
+      ring_average_row_index = hi(ra_dim_row) - m + 1
+    end if
+
+  end function ring_average_row_index
+
+  !> Start ring sums of nq quantities: find the AMR level of the blocks on the poles,
+  !> which must be one level, and zero ra_sum.
+  subroutine ring_average_sums_begin(nq)
+    use mod_global_parameters
+    use mod_comm_lib, only: mpistop
+
+    integer, intent(in) :: nq
+    integer             :: iigrid, igrid, pole, levels(2), n_along, ngl(ndim), bnx(ndim)
+
+    ! levels(1) is the highest level on a pole, levels(2) minus the lowest.
+    levels = -huge(1)
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      do pole = 1, 2
+        if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+        levels(1) = max(levels(1), node(plevel_,igrid))
+        levels(2) = max(levels(2), -node(plevel_,igrid))
+      end do
+    end do
+    call MPI_ALLREDUCE(MPI_IN_PLACE, levels, 2, MPI_INTEGER, MPI_MAX, icomm, ierrmpi)
+    if(levels(1) /= -levels(2)) call mpistop( &
+      "ring_average: ring sums need every block on a pole at one AMR level")
+    ra_pole_level = levels(1)
+
+    n_along = 1
+    ^D&ngl(^D)=ng^D(ra_pole_level);
+    ^D&bnx(^D)=block_nx^D;
+    if(ra_dim_along > 0) n_along = ngl(ra_dim_along)*bnx(ra_dim_along)
+
+    if(allocated(ra_sum)) deallocate(ra_sum)
+    allocate(ra_sum(n_along, max(ra_rows(ra_pole_level),1), 2, nq))
+    ra_sum = 0.d0
+
+  end subroutine ring_average_sums_begin
+
+  !> Add q, over the averaged cells of one block, to the ring of each cell. Not thread
+  !> safe: call it outside OpenMP loops over blocks, or in a critical section.
+  subroutine ring_average_sums_add(igrid, ixI^L, q, nq)
+    use mod_global_parameters
+
+    integer, intent(in)          :: igrid, ixI^L, nq
+    double precision, intent(in) :: q(ixI^S,1:nq)
+    integer :: pole, m, ia, ix^D, ixv(ndim), lo(ndim), ig(ndim), bnx(ndim), nrows
+
+    nrows = ra_rows(node(plevel_,igrid))
+    if(nrows == 0) return
+    ^D&lo(^D)=ixMlo^D;
+    ^D&ig(^D)=node(pig^D_,igrid);
+    ^D&bnx(^D)=block_nx^D;
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        ^D&ixv(^D)=ix^D;
+        if(pole == 1) then
+          m = ixv(ra_dim_row) - ring_average_row_index(1, 1) + 1
+        else
+          m = ring_average_row_index(2, 1) - ixv(ra_dim_row) + 1
+        end if
+        if(m > nrows) cycle
+        ia = 1
+        if(ra_dim_along > 0) ia = (ig(ra_dim_along)-1)*bnx(ra_dim_along) &
+          + ixv(ra_dim_along) - lo(ra_dim_along) + 1
+        ra_sum(ia, m, pole, 1:nq) = ra_sum(ia, m, pole, 1:nq) + q(ix^D, 1:nq)
+      {end do\}
+    end do
+
+  end subroutine ring_average_sums_add
+
+  !> Complete the ring sums over all processes.
+  subroutine ring_average_sums_end()
+    use mod_global_parameters
+
+    call MPI_ALLREDUCE(MPI_IN_PLACE, ra_sum, size(ra_sum), MPI_DOUBLE_PRECISION, MPI_SUM, &
+      icomm, ierrmpi)
+
+  end subroutine ring_average_sums_end
+
+end module mod_ring_average

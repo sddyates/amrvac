@@ -10,7 +10,8 @@ mod_geometry.t mod_ghostcells_update.t mod_small_values.t  \
 mod_fix_conserve.t mod_source.t mod_initialize.t  \
 mod_amrvac.t mod_bc_data.t mod_lookup_table.t    \
 mod_constrained_transport.t mod_multigrid_coupling.t \
-mod_supertimestepping.t mod_init_datafromfile.t mod_trac.t mod_datacube.t
+mod_supertimestepping.t mod_init_datafromfile.t mod_trac.t mod_datacube.t \
+mod_ring_average.t
 FOBJECTS += m_octree_mg_$(NDIM)d.t
 # Add multigrid files and dependencies. Due to the m_ prefix, the
 # list_module_deps.sh script ignores these dependencies.
@@ -449,6 +450,7 @@ mod_initialize.o: mod_global_parameters.mod
 mod_initialize.o: mod_init_datafromfile.mod
 mod_initialize.o: mod_input_output.mod
 mod_initialize.o: mod_physics.mod
+mod_initialize.o: mod_ring_average.mod
 mod_initialize.o: mod_usr_methods.mod
 mod_initialize_amr.o: mod_amr_solution_node.mod
 mod_initialize_amr.o: mod_comm_lib.mod
@@ -735,6 +737,9 @@ mod_rho_phys.o: mod_variables.mod
 mod_rho_roe.o: mod_global_parameters.mod
 mod_rho_roe.o: mod_physics_roe.mod
 mod_rho_roe.o: mod_rho_phys.mod
+mod_ring_average.o: mod_comm_lib.mod
+mod_ring_average.o: mod_geometry.mod
+mod_ring_average.o: mod_global_parameters.mod
 mod_rotating_frame.o: mod_comm_lib.mod
 mod_rotating_frame.o: mod_geometry.mod
 mod_rotating_frame.o: mod_global_parameters.mod
