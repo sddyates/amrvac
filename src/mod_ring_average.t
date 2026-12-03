@@ -49,8 +49,9 @@ module mod_ring_average
   integer, allocatable, public :: ra_csize(:,:)
   !> Averaged rows by AMR level
   integer, allocatable, public :: ra_rows(:)
-  !> Ring sums by global index along the axis, row, pole and quantity, after
-  !> ring_average_sums_end; and the AMR level of the blocks on the poles
+  !> Ring sums by global index along the axis (cells from 1, faces between them from 0),
+  !> row, pole and quantity, after ring_average_sums_end; and the AMR level of the blocks
+  !> on the poles
   double precision, allocatable, public :: ra_sum(:,:,:,:)
   integer, public :: ra_pole_level = 0
 
@@ -124,6 +125,15 @@ contains
     ! Eq. 8 is written for a uniform spacing normal to the axis.
     if(stretched_dim(ra_dim_row) .and. trim(ring_average_chunks) == 'auto') call mpistop( &
       "ring_average_chunks = 'auto' needs a uniform grid normal to the axis")
+
+    ! The field average under CT is written for theta poles of a 3-D spherical grid.
+    if(stagger_grid .and. (coordinate /= spherical .or. ndim /= 3)) call mpistop( &
+      "ring_average under CT (staggered field) needs a 3-D spherical grid")
+    ! The Fourier step needs the whole ring.
+    if(stagger_grid .and. ring_average_fourier) then
+      if(abs(xmax_phi() - xmin_phi() - 2.d0*dpi) > 1.d-10) call mpistop( &
+        "ring_average_fourier needs phi over the whole circle")
+    end if
 
     select case(trim(ring_average_energy))
     case('total', 'pressure')
@@ -207,6 +217,20 @@ contains
         'their cells are normal to the axis (eq. 8 ratio above 1)'
     end if
 
+  contains
+
+    double precision function xmin_phi()
+      double precision :: xm(ndim)
+      ^D&xm(^D)=xprobmin^D;
+      xmin_phi = xm(ra_dim_phi)
+    end function xmin_phi
+
+    double precision function xmax_phi()
+      double precision :: xm(ndim)
+      ^D&xm(^D)=xprobmax^D;
+      xmax_phi = xm(ra_dim_phi)
+    end function xmax_phi
+
   end subroutine ring_average_init
 
   !> Whether a block touches a pole: pole 1 is theta = 0 (spherical) or r = 0
@@ -274,7 +298,7 @@ contains
     if(ra_dim_along > 0) n_along = ngl(ra_dim_along)*bnx(ra_dim_along)
 
     if(allocated(ra_sum)) deallocate(ra_sum)
-    allocate(ra_sum(n_along, max(ra_rows(ra_pole_level),1), 2, nq))
+    allocate(ra_sum(0:n_along, max(ra_rows(ra_pole_level),1), 2, nq))
     ra_sum = 0.d0
 
   end subroutine ring_average_sums_begin
@@ -321,18 +345,22 @@ contains
 
   end subroutine ring_average_sums_end
 
-  !> Average the fluid over every chunk of the blocks on a pole: called after each stage,
-  !> before the ghost cells are filled, and once before the main loop. Every flux
-  !> variable is averaged by volume, except the energy and, under CT (stagger_grid), the
-  !> magnetic field, which the faces carry. The pressure is then made uniform over the
-  !> chunk while each cell keeps its own magnetic energy: with
-  !> ring_average_energy = 'total' its value keeps the sum of V e of the chunk, with
-  !> 'pressure' it is the volume mean of p.
+  !> Average the fluid, and under CT the face field, over every chunk of the blocks on a
+  !> pole: called after each stage, before the ghost cells are filled, and once before
+  !> the main loop. Every flux variable is averaged by volume, except the energy and,
+  !> under CT (stagger_grid), the magnetic field, which the faces carry
+  !> (ring_average_field_block). The pressure is then made uniform over the chunk while
+  !> each cell keeps its own magnetic energy: with ring_average_energy = 'total' its
+  !> value keeps the sum of V e of the chunk, so the magnetic energy the field average
+  !> removes becomes heat; with 'pressure' it is the volume mean of p.
   subroutine ring_average_fluid(psb)
     use mod_global_parameters
 
     type(state), target :: psb(max_blocks)
     integer             :: iigrid, igrid
+
+    ! The m = 0, 1 parts of the face fluxes need sums around whole rings.
+    if(stagger_grid .and. ring_average_fourier) call ring_average_field_sums(psb)
 
     do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
       if(ra_rows(node(plevel_,igrid)) == 0) cycle
@@ -353,11 +381,14 @@ contains
 
     integer, intent(in) :: igrid
     type(state)         :: s
-    double precision    :: wprim(ixG^T,1:nw), wt(ixG^T,1:nw)
+    double precision    :: wprim(ixG^T,1:nw), wt(ixG^T,1:nw), wc(ixG^T,1:nw)
     double precision    :: e1(ixG^T), e2(ixG^T), e3(ixG^T), slope(ixG^T), e0(ixG^T)
     double precision, allocatable :: sum_v(:), sum_w(:,:), sum_p(:), sum_e(:), &
       sum_e0(:), sum_slope(:)
     integer             :: chunk(ixG^T)
+    ! Cells whose energy is set here: the chunks, and under CT also the row beyond the
+    ! last averaged row, whose phi faces the field average changes.
+    logical             :: touched(ixG^T)
     logical             :: averaged(nw)
     integer :: level, nrows, pole, m, nc, n_along, n_chunks, c, iw, ix^D
     integer :: ixv(ndim), lo(ndim), hi(ndim), bnx(ndim)
@@ -393,6 +424,17 @@ contains
     end do
     n_chunks = 2*nrows*n_along*bnx(ra_dim_phi)
 
+    touched = chunk > 0
+    if(stagger_grid) then
+      do pole = 1, 2
+        if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+        {do ix^DB=ixMlo^DB,ixMhi^DB\}
+          ^D&ixv(^D)=ix^D;
+          if(ixv(ra_dim_row) == ring_average_row_index(pole, nrows+1)) touched(ix^D) = .true.
+        {end do\}
+      end do
+    end if
+
     averaged(1:nw) = .false.
     averaged(1:nwflux) = .true.
     if(iw_e > 0) averaged(iw_e) = .false.
@@ -424,6 +466,9 @@ contains
       end if
     {end do\}
 
+    ! The face field, and from it the field at the cell centres, under CT
+    if(stagger_grid) call ring_average_field_block(igrid, s)
+
     {do ix^DB=ixMlo^DB,ixMhi^DB\}
       c = chunk(ix^D)
       if(c == 0) cycle
@@ -439,23 +484,23 @@ contains
     ! then replaced.
     wt(ixG^T,1:nw) = s%w(ixG^T,1:nw)
     e_trial = 4.d0*maxval(abs(s%w(ixM^T,iw_e))) + 1.d0
-    where(chunk(ixG^T) > 0) wt(ixG^T,iw_e) = e_trial
+    where(touched(ixG^T)) wt(ixG^T,iw_e) = e_trial
     call phys_to_primitive(ixG^LL, ixM^LL, wt, s%x)
     wt(ixG^T,iw_e) = 1.d0
-    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
-    e1(ixG^T) = wprim(ixG^T,iw_e)
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e1(ixG^T) = wc(ixG^T,iw_e)
     wt(ixG^T,iw_e) = 2.d0
-    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
-    e2(ixG^T) = wprim(ixG^T,iw_e)
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e2(ixG^T) = wc(ixG^T,iw_e)
     wt(ixG^T,iw_e) = 3.d0
-    wprim(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wprim, s%x)
-    e3(ixG^T) = wprim(ixG^T,iw_e)
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e3(ixG^T) = wc(ixG^T,iw_e)
     slope(ixG^T) = e2(ixG^T) - e1(ixG^T)
     e0(ixG^T) = e1(ixG^T) - slope(ixG^T)
-    if(any(chunk(ixM^T) > 0 .and. abs(e3(ixM^T) - e2(ixM^T) - slope(ixM^T)) &
+    if(any(touched(ixM^T) .and. abs(e3(ixM^T) - e2(ixM^T) - slope(ixM^T)) &
       > 1.d-10*abs(slope(ixM^T)))) call mpistop( &
       "ring_average: the energy is not linear in the pressure (equation of state)")
 
@@ -470,7 +515,11 @@ contains
 
     {do ix^DB=ixMlo^DB,ixMhi^DB\}
       c = chunk(ix^D)
-      if(c == 0) cycle
+      ! The row beyond the averaged rows keeps its pressure under its new field.
+      if(c == 0) then
+        if(touched(ix^D)) s%w(ix^D,iw_e) = e0(ix^D) + slope(ix^D)*wprim(ix^D,iw_e)
+        cycle
+      end if
       if(trim(ring_average_energy) == 'total') then
         p_chunk = (sum_e(c) - sum_e0(c))/sum_slope(c)
       else
@@ -480,5 +529,174 @@ contains
     {end do\}
 
   end subroutine ring_average_fluid_block
+
+  !> The Fourier sums of the face fluxes of every averaged ring, for the m = 0, 1 parts
+  !> (Zhang et al. eqs. 15-17): sum of Phi, of Phi cos(phi) and of Phi sin(phi), for the
+  !> radial faces (quantities 1-3, by global face index along r) and the theta faces
+  !> away from the pole (4-6, by global cell index along r) of each row. Each face is
+  !> counted by one block: an interior radial face by the block below it.
+  subroutine ring_average_field_sums(psb)
+    use mod_global_parameters
+
+    type(state), target :: psb(max_blocks)
+    {^IFTHREED
+    integer          :: iigrid, igrid, level, pole, m, j, jf, i, k, g, nrows
+    double precision :: flux, phi
+
+    call ring_average_sums_begin(6)
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      level = node(plevel_,igrid)
+      nrows = ra_rows(level)
+      do pole = 1, 2
+        if(nrows == 0 .or. .not.ring_average_block_on_pole(igrid, pole)) cycle
+        do m = 1, nrows
+          j = ring_average_row_index(pole, m)
+          jf = j
+          if(pole == 2) jf = j - 1
+          do k = ixMlo3, ixMhi3
+            phi = psb(igrid)%x(ixMlo1,j,k,3)
+            do i = ixMlo1, ixMhi1
+              g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
+              flux = psb(igrid)%ws(i,j,k,1)*psb(igrid)%surfaceC(i,j,k,1)
+              ra_sum(g,m,pole,1:3) = ra_sum(g,m,pole,1:3) + flux*[1.d0, cos(phi), sin(phi)]
+              flux = psb(igrid)%ws(i,jf,k,2)*psb(igrid)%surfaceC(i,jf,k,2)
+              ra_sum(g,m,pole,4:6) = ra_sum(g,m,pole,4:6) + flux*[1.d0, cos(phi), sin(phi)]
+            end do
+          end do
+        end do
+      end do
+    end do
+    call ring_average_sums_end()
+    }
+  end subroutine ring_average_field_sums
+
+  !> The face field of one block on a theta pole under CT (Zhang et al. 2019, section
+  !> 2.2). In each averaged row, the flux through the radial faces of its cells and
+  !> through its theta face away from the pole is replaced by its m = 0, 1 part plus the
+  !> chunk mean of the rest (eqs. 15-18, with ring_average_fourier; otherwise by the
+  !> chunk mean). The change of each face is written as the running sum along phi of an
+  !> electric field on its edges (eqs. 5-6), which also changes the phi faces of the
+  !> cells on either side, so that div B is kept cell by cell. The sum vanishes at the
+  !> edge of every chunk, so the phi faces on the block's edges, shared with its
+  !> neighbours, do not change. Radial faces on the domain boundary are not averaged:
+  !> their flux is a boundary condition. The cell-centred field of the rows whose faces
+  !> changed follows from the faces.
+  subroutine ring_average_field_block(igrid, s)
+    use mod_global_parameters
+    use mod_physics, only: phys_face_to_center
+
+    integer, intent(in) :: igrid
+    type(state)         :: s
+    {^IFTHREED
+    double precision :: dflux_r(ixGlo1:ixGhi1,ixGlo2:ixGhi2,ixGlo3:ixGhi3)
+    double precision :: dflux_t(ixGlo1:ixGhi1,ixGlo2:ixGhi2,ixGlo3:ixGhi3)
+    double precision :: run_r(ixGlo1:ixGhi1,ixGlo2:ixGhi2), run_t(ixGlo1:ixGhi1,ixGlo2:ixGhi2)
+    double precision :: flux(ixGlo3:ixGhi3), mode(ixGlo3:ixGhi3), coef(3), mean, n_ring
+    integer :: level, nrows, pole, m, j, jf, i, k, k0, nc, g, ilo, ihi, jlo, jhi
+
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    n_ring = dble(ng3(level)*block_nx3)
+    dflux_r = 0.d0
+    dflux_t = 0.d0
+    ! Radial faces from the block's lower face to its upper one, less those on the
+    ! domain boundary
+    ilo = ixMlo1 - 1
+    if(node(pig1_,igrid) == 1) ilo = ixMlo1
+    ihi = ixMhi1
+    if(node(pig1_,igrid) == ng1(level)) ihi = ixMhi1 - 1
+
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      do m = 1, nrows
+        j = ring_average_row_index(pole, m)
+        jf = j
+        if(pole == 2) jf = j - 1
+        nc = ra_csize(m, level)
+
+        do i = ilo, ihi
+          g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
+          flux(ixMlo3:ixMhi3) = s%ws(i,j,ixMlo3:ixMhi3,1)*s%surfaceC(i,j,ixMlo3:ixMhi3,1)
+          call fourier_mode(ra_sum_or_zero(g, m, pole, 1))
+          call chunk_mean()
+          dflux_r(i,j,ixMlo3:ixMhi3) = flux(ixMlo3:ixMhi3) &
+            - s%ws(i,j,ixMlo3:ixMhi3,1)*s%surfaceC(i,j,ixMlo3:ixMhi3,1)
+          s%ws(i,j,ixMlo3:ixMhi3,1) = flux(ixMlo3:ixMhi3)/s%surfaceC(i,j,ixMlo3:ixMhi3,1)
+        end do
+
+        do i = ixMlo1, ixMhi1
+          g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
+          flux(ixMlo3:ixMhi3) = s%ws(i,jf,ixMlo3:ixMhi3,2)*s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
+          call fourier_mode(ra_sum_or_zero(g, m, pole, 4))
+          call chunk_mean()
+          dflux_t(i,jf,ixMlo3:ixMhi3) = flux(ixMlo3:ixMhi3) &
+            - s%ws(i,jf,ixMlo3:ixMhi3,2)*s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
+          s%ws(i,jf,ixMlo3:ixMhi3,2) = flux(ixMlo3:ixMhi3)/s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
+        end do
+      end do
+
+      ! The phi faces of the cells of the averaged rows and of the row beyond them. For
+      ! the cell (i,j,k), with run_r the running sum over phi of the change of each radial
+      ! face and run_t that of each theta face, the change of the flux through its upper
+      ! phi face is -(run_r(i) - run_r(i-1)) - (run_t(j) - run_t(j-1)): the change of its
+      ! net flux out is then 0. The upper phi face of the block's last cell is shared.
+      if(pole == 1) then
+        jlo = ixMlo2
+        jhi = ixMlo2 + nrows
+      else
+        jlo = ixMhi2 - nrows
+        jhi = ixMhi2
+      end if
+      run_r = 0.d0
+      run_t = 0.d0
+      do k = ixMlo3, ixMhi3 - 1
+        run_r(:,:) = run_r(:,:) + dflux_r(:,:,k)
+        run_t(:,:) = run_t(:,:) + dflux_t(:,:,k)
+        do j = jlo, jhi
+          do i = ixMlo1, ixMhi1
+            s%ws(i,j,k,3) = s%ws(i,j,k,3) - ((run_r(i,j) - run_r(i-1,j)) &
+              + (run_t(i,j) - run_t(i,j-1)))/s%surfaceC(i,j,k,3)
+          end do
+        end do
+      end do
+
+      ! The field at the cell centres of the rows whose faces changed, and only there
+      call phys_face_to_center(ixMlo1,jlo,ixMlo3,ixMhi1,jhi,ixMhi3, s)
+    end do
+
+  contains
+
+    !> The sums of the ring from ra_sum, or zeros without the Fourier step
+    function ra_sum_or_zero(g, m, pole, q) result(sums)
+      integer, intent(in) :: g, m, pole, q
+      double precision    :: sums(3)
+      if(ring_average_fourier) then
+        sums = ra_sum(g, m, pole, q:q+2)
+      else
+        sums = 0.d0
+      end if
+    end function ra_sum_or_zero
+
+    !> mode = A0 + A1 cos(phi) + B1 sin(phi) from the ring sums; A1 and B1 with 2/N, as
+    !> a discrete Fourier transform has them (the paper's eq. 16 prints 1/N for A_m,
+    !> which leaves half of the cos(phi) part in the residual)
+    subroutine fourier_mode(sums)
+      double precision, intent(in) :: sums(3)
+      coef(1) = sums(1)/n_ring
+      coef(2:3) = 2.d0*sums(2:3)/n_ring
+      do k = ixMlo3, ixMhi3
+        mode(k) = coef(1) + coef(2)*cos(s%x(ixMlo1,j,k,3)) + coef(3)*sin(s%x(ixMlo1,j,k,3))
+      end do
+    end subroutine fourier_mode
+
+    !> flux = mode + the chunk mean of (flux - mode)
+    subroutine chunk_mean()
+      do k0 = ixMlo3, ixMhi3, nc
+        mean = sum(flux(k0:k0+nc-1) - mode(k0:k0+nc-1))/dble(nc)
+        flux(k0:k0+nc-1) = mode(k0:k0+nc-1) + mean
+      end do
+    end subroutine chunk_mean
+    }
+  end subroutine ring_average_field_block
 
 end module mod_ring_average
