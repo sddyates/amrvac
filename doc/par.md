@@ -896,6 +896,7 @@ to issues, which can sometimes be avoided by setting `stretch_uncentered` to fal
       typecourant= 'maxsum' | 'summax' | 'minimum'
       dtdiffpar= DOUBLE
       slowsteps= INTEGER
+      dt_diagnose= F | T
     /
 
 ### dtpar, courantpar, typecourant, dtdiffpar, dtTCpar, slowsteps {#par_dt}
@@ -921,6 +922,19 @@ according to the
 formula, where `step=1..slowsteps-1`. This reduction can help to avoid
 problems resulting from numerically unfavourable initial conditions, e.g. very
 sharp discontinuities. It is normally inactive with a default value -1.
+
+### dt_diagnose {#par_dt_diagnose}
+
+With `dt_diagnose=T` (default `F`) the first process writes, every time step, every limit on
+`dt` to the file `<base_filename>dt_diag.log`, which is replaced at each start: the Courant
+limit and the cell that sets it, the limits of the physics module and of _usr_get_dt_, the time
+to the next output, and, for each term advanced by super-time-stepping, its explicit time
+step (times `sts_dtpar`), its number of cycles and whether `sts_ncycles` lowered `dt`. For
+thermal conduction it also gives the cell that sets the explicit limit: the direction that sets
+it, its position, the explicit `dt` of each direction in that block, its temperature in K,
+density in g cm^-3, field direction, cell widths and parallel conductivity. The header lines,
+which start with `#`, name the columns; `1e99` marks a limit that is not active. It changes no
+result: the snapshots are the same with it on and off.
 
 # Physics-dependent Namelists {#par_pdpnamelists}
 
