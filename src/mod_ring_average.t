@@ -44,6 +44,10 @@ module mod_ring_average
   double precision, public :: ring_average_afix = 0.5d0
   !> The Courant step from the chunk width in phi in the averaged rows (eq. 7 of the paper)
   logical, public          :: ring_average_courant = .true.
+  !> For tests only, set from a setup's code, not the par file: the conduction limit from
+  !> the chunk width as with ring_average_sts, but cell-scale gradients in phi and no
+  !> average after each cycle, the control that should be unstable
+  logical, public          :: ra_sts_control = .false.
 
   !> Dimension normal to the axis along which rows are counted, the phi dimension, and
   !> the dimension along the axis (0 if there is none, as in 2-D polar)
@@ -66,6 +70,8 @@ module mod_ring_average
   public :: ring_average_sums_end
   public :: ring_average_fluid
   public :: ring_average_chunk_width
+  public :: ring_average_conduction_factor
+  public :: ring_average_chunk_mean
 
 contains
 
@@ -93,6 +99,7 @@ contains
     use mod_global_parameters
     use mod_geometry, only: coordinate, spherical, cylindrical
     use mod_comm_lib, only: mpistop
+    use mod_supertimestepping, only: sts_after_cycle
 
     integer          :: bnx(ndim), dnx(ndim), level, row_cap, m, nc
     double precision :: xmin(ndim), xmax(ndim), dphi1, dphi, ratio
@@ -150,6 +157,9 @@ contains
       call mpistop("ring_average_sts_limit must be 'mean' or 'cell'")
     end select
     if(ring_average_afix < 0.d0) call mpistop("ring_average_afix must not be negative")
+
+    ! The thermal energy of each chunk averaged after every cycle of super time stepping
+    if(ring_average_sts) sts_after_cycle => ring_average_sts_cycle
 
     allocate(ra_csize(row_cap, refine_max_level), ra_rows(refine_max_level))
     ra_csize = 1
@@ -407,27 +417,8 @@ contains
     n_along = 1
     if(ra_dim_along > 0) n_along = bnx(ra_dim_along)
 
-    ! The chunk of each cell, numbered from 1 by pole, row, index along the axis and
-    ! position in phi; 0 outside the averaged rows.
-    chunk = 0
-    do pole = 1, 2
-      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
-      {do ix^DB=ixMlo^DB,ixMhi^DB\}
-        ^D&ixv(^D)=ix^D;
-        if(pole == 1) then
-          m = ixv(ra_dim_row) - lo(ra_dim_row) + 1
-        else
-          m = hi(ra_dim_row) - ixv(ra_dim_row) + 1
-        end if
-        if(m > nrows) cycle
-        nc = ra_csize(m, level)
-        c = (ixv(ra_dim_phi) - lo(ra_dim_phi))/nc
-        if(ra_dim_along > 0) c = c + bnx(ra_dim_phi)*(ixv(ra_dim_along) - lo(ra_dim_along))
-        c = c + bnx(ra_dim_phi)*n_along*((m-1) + nrows*(pole-1))
-        chunk(ix^D) = c + 1
-      {end do\}
-    end do
-    n_chunks = 2*nrows*n_along*bnx(ra_dim_phi)
+    ! The chunk of each cell; 0 outside the averaged rows
+    call ring_average_chunk_map(igrid, chunk, n_chunks)
 
     touched = chunk > 0
     if(stagger_grid) then
@@ -739,5 +730,134 @@ contains
     end do
 
   end subroutine ring_average_chunk_width
+
+  !> The chunk of each cell of a block on a pole, numbered from 1 by pole, row, index
+  !> along the axis and position in phi; 0 outside the averaged rows and in the ghost
+  !> cells. n_chunks is the largest number.
+  subroutine ring_average_chunk_map(igrid, chunk, n_chunks)
+    use mod_global_parameters
+
+    integer, intent(in)  :: igrid
+    integer, intent(out) :: chunk(ixG^T), n_chunks
+    integer :: level, nrows, pole, m, c, n_along, ix^D, ixv(ndim), lo(ndim), hi(ndim)
+    integer :: bnx(ndim)
+
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    ^D&bnx(^D)=block_nx^D;
+    n_along = 1
+    if(ra_dim_along > 0) n_along = bnx(ra_dim_along)
+    n_chunks = 2*nrows*n_along*bnx(ra_dim_phi)
+    chunk = 0
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        ^D&ixv(^D)=ix^D;
+        if(pole == 1) then
+          m = ixv(ra_dim_row) - lo(ra_dim_row) + 1
+        else
+          m = hi(ra_dim_row) - ixv(ra_dim_row) + 1
+        end if
+        if(m > nrows) cycle
+        c = (ixv(ra_dim_phi) - lo(ra_dim_phi))/ra_csize(m, level)
+        if(ra_dim_along > 0) c = c + bnx(ra_dim_phi)*(ixv(ra_dim_along) - lo(ra_dim_along))
+        c = c + bnx(ra_dim_phi)*n_along*((m-1) + nrows*(pole-1))
+        chunk(ix^D) = c + 1
+      {end do\}
+    end do
+
+  end subroutine ring_average_chunk_map
+
+  !> Replace q in the averaged cells of a block by its volume mean over each chunk.
+  subroutine ring_average_chunk_mean(igrid, ixI^L, q)
+    use mod_global_parameters
+
+    integer, intent(in)             :: igrid, ixI^L
+    double precision, intent(inout) :: q(ixI^S)
+    double precision, allocatable   :: sum_v(:), sum_q(:)
+    integer :: chunk(ixG^T), n_chunks, c, ix^D
+
+    if(ra_rows(node(plevel_,igrid)) == 0) return
+    call ring_average_chunk_map(igrid, chunk, n_chunks)
+    allocate(sum_v(n_chunks), sum_q(n_chunks))
+    sum_v = 0.d0
+    sum_q = 0.d0
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      sum_v(c) = sum_v(c) + ps(igrid)%dvolume(ix^D)
+      sum_q(c) = sum_q(c) + ps(igrid)%dvolume(ix^D)*q(ix^D)
+    {end do\}
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c > 0) q(ix^D) = sum_q(c)/sum_v(c)
+    {end do\}
+
+  end subroutine ring_average_chunk_mean
+
+  !> After each cycle of super time stepping (the hook sts_after_cycle): average the
+  !> term's variables iw_start to iw_end over every chunk, by volume, before the ghost
+  !> cells are filled. For thermal conduction this is the energy, internal during the
+  !> cycles; density, momentum and field do not change in them. Each chunk then acts as
+  !> one cell in phi, which the conduction limit from the chunk width needs.
+  subroutine ring_average_sts_cycle(psb, iw_start, iw_end)
+    use mod_global_parameters
+    use mod_variables, only: iw_mag
+
+    type(state), target :: psb(max_blocks)
+    integer, intent(in) :: iw_start, iw_end
+    double precision    :: q(ixG^T)
+    integer             :: iigrid, igrid, iw
+
+    if(ra_sts_control) return
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      if(ra_rows(node(plevel_,igrid)) == 0) cycle
+      if(.not.(ring_average_block_on_pole(igrid, 1) .or. &
+               ring_average_block_on_pole(igrid, 2))) cycle
+      do iw = iw_start, iw_end
+        if(stagger_grid .and. any(iw_mag(:) == iw)) cycle
+        q(ixG^T) = psb(igrid)%w(ixG^T,iw)
+        call ring_average_chunk_mean(igrid, ixG^LL, q)
+        psb(igrid)%w(ixM^T,iw) = q(ixM^T)
+      end do
+    end do
+
+  end subroutine ring_average_sts_cycle
+
+  !> The cells per chunk of every cell of a block, ghost cells included, for thermal
+  !> conduction on the chunk scale: 1 outside the averaged rows. Ghost cells along the
+  !> axis and in phi lie in the same rows; ghost rows across the pole hold the rows on
+  !> the far side, so ghost row g takes the factor of row g.
+  subroutine ring_average_conduction_factor(igrid, ixI^L, fac)
+    use mod_global_parameters
+
+    integer, intent(in)           :: igrid, ixI^L
+    double precision, intent(out) :: fac(ixI^S)
+    integer :: level, nrows, pole, m, ix^D, ixv(ndim), lo(ndim), hi(ndim)
+
+    fac = 1.d0
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    if(nrows == 0) return
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    do pole = 1, 2
+      if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+      {do ix^DB=ixImin^DB,ixImax^DB\}
+        ^D&ixv(^D)=ix^D;
+        if(pole == 1) then
+          m = ixv(ra_dim_row) - lo(ra_dim_row) + 1
+          if(m < 1) m = lo(ra_dim_row) - ixv(ra_dim_row)
+        else
+          m = hi(ra_dim_row) - ixv(ra_dim_row) + 1
+          if(m < 1) m = ixv(ra_dim_row) - hi(ra_dim_row)
+        end if
+        if(m >= 1 .and. m <= nrows) fac(ix^D) = dble(ra_csize(m, level))
+      {end do\}
+    end do
+
+  end subroutine ring_average_conduction_factor
 
 end module mod_ring_average

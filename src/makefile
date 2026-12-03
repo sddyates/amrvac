@@ -744,6 +744,7 @@ mod_ring_average.o: mod_comm_lib.mod
 mod_ring_average.o: mod_geometry.mod
 mod_ring_average.o: mod_global_parameters.mod
 mod_ring_average.o: mod_physics.mod
+mod_ring_average.o: mod_supertimestepping.mod
 mod_ring_average.o: mod_variables.mod
 mod_rotating_frame.o: mod_comm_lib.mod
 mod_rotating_frame.o: mod_geometry.mod
@@ -831,6 +832,7 @@ mod_thermal_conduction.o: mod_constants.mod
 mod_thermal_conduction.o: mod_fix_conserve.mod
 mod_thermal_conduction.o: mod_geometry.mod
 mod_thermal_conduction.o: mod_global_parameters.mod
+mod_thermal_conduction.o: mod_ring_average.mod
 mod_thermal_conduction.o: mod_small_values.mod
 mod_thermal_conduction.o: mod_supertimestepping.mod
 mod_thermal_emission.o: mod_comm_lib.mod
