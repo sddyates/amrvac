@@ -919,6 +919,7 @@ contains
         ! Only a 3-D spherical grid has edges along a polar axis that carry E_r.
         if(ndim /= 3 .or. coordinate /= spherical) &
           call mpistop("ct_axis_er 'zero' or 'mean' needs a 3-D spherical grid")
+        phys_ct_axis_one_er = .true.
         ! The face correction keeps the thermal energy by changing e with B^2/2;
         ! the semi-relativistic energy also holds the electric field.
         if(trim(ct_axis_er) == 'mean' .and. mhd_semirelativistic) &

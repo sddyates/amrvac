@@ -61,6 +61,8 @@ module mod_ring_average
   !> on the poles
   double precision, allocatable, public :: ra_sum(:,:,:,:)
   integer, public :: ra_pole_level = 0
+  !> Whether the current call of ring_average_fluid applies the field-loop damping
+  logical :: ra_damping = .false.
 
   public :: ring_average_init
   public :: ring_average_block_on_pole
@@ -100,6 +102,7 @@ contains
     use mod_geometry, only: coordinate, spherical, cylindrical
     use mod_comm_lib, only: mpistop
     use mod_supertimestepping, only: sts_after_cycle
+    use mod_physics, only: phys_ct_axis_one_er
 
     integer          :: bnx(ndim), dnx(ndim), level, row_cap, m, nc
     double precision :: xmin(ndim), xmax(ndim), dphi1, dphi, ratio
@@ -157,6 +160,10 @@ contains
       call mpistop("ring_average_sts_limit must be 'mean' or 'cell'")
     end select
     if(ring_average_afix < 0.d0) call mpistop("ring_average_afix must not be negative")
+    ! The damping is one E_r on the axis for the whole ring; with ct_axis_er = 'none'
+    ! the axis edges keep their own E_r.
+    if(stagger_grid .and. ring_average_afix > 0.d0 .and. .not.phys_ct_axis_one_er) &
+      call mpistop("ring_average_afix > 0 needs ct_axis_er = 'zero' or 'mean'")
 
     ! The thermal energy of each chunk averaged after every cycle of super time stepping
     if(ring_average_sts) sts_after_cycle => ring_average_sts_cycle
@@ -367,15 +374,22 @@ contains
   !> (ring_average_field_block). The pressure is then made uniform over the chunk while
   !> each cell keeps its own magnetic energy: with ring_average_energy = 'total' its
   !> value keeps the sum of V e of the chunk, so the magnetic energy the field average
-  !> removes becomes heat; with 'pressure' it is the volume mean of p.
-  subroutine ring_average_fluid(psb)
+  !> removes becomes heat; with 'pressure' it is the volume mean of p. After a stage
+  !> (stage present and true) the field-loop damping (ring_average_afix) comes first.
+  subroutine ring_average_fluid(psb, stage)
     use mod_global_parameters
 
     type(state), target :: psb(max_blocks)
+    logical, intent(in), optional :: stage
     integer             :: iigrid, igrid
 
-    ! The m = 0, 1 parts of the face fluxes need sums around whole rings.
-    if(stagger_grid .and. ring_average_fourier) call ring_average_field_sums(psb)
+    ra_damping = .false.
+    if(present(stage)) ra_damping = stage .and. stagger_grid .and. ring_average_afix > 0.d0
+
+    ! The m = 0, 1 parts of the face fluxes, and the mean phi flux of row 1 for the
+    ! damping, need sums around whole rings.
+    if(stagger_grid .and. (ring_average_fourier .or. ra_damping)) &
+      call ring_average_field_sums(psb)
 
     do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
       if(ra_rows(node(plevel_,igrid)) == 0) cycle
@@ -529,9 +543,11 @@ contains
   !> The Fourier sums of the face fluxes of every averaged ring, for the m = 0, 1 parts
   !> (Zhang et al. eqs. 15-17): sum of Phi, of Phi cos(phi) and of Phi sin(phi), for the
   !> radial faces (quantities 1-3, by global face index along r) and the theta faces
-  !> away from the pole (4-6, by global cell index along r) of each row. Each face is
-  !> counted by one block: a radial face by the block below it, the domain's lower face
-  !> by the block above it.
+  !> away from the pole (4-6, by global cell index along r) of each row; and the sum of
+  !> the flux through the phi faces of row 1 (7, row 1 only, by global cell index along
+  !> r), for the field-loop damping. Each face is counted by one block: a radial face by
+  !> the block below it, the domain's lower face by the block above it, a phi face by the
+  !> block whose cell it closes in +phi.
   subroutine ring_average_field_sums(psb)
     use mod_global_parameters
 
@@ -540,7 +556,7 @@ contains
     integer          :: iigrid, igrid, level, pole, m, j, jf, i, k, g, nrows
     double precision :: flux, phi
 
-    call ring_average_sums_begin(6)
+    call ring_average_sums_begin(7)
     do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
       level = node(plevel_,igrid)
       nrows = ra_rows(level)
@@ -563,6 +579,8 @@ contains
               ra_sum(g,m,pole,1:3) = ra_sum(g,m,pole,1:3) + flux*[1.d0, cos(phi), sin(phi)]
               flux = psb(igrid)%ws(i,jf,k,2)*psb(igrid)%surfaceC(i,jf,k,2)
               ra_sum(g,m,pole,4:6) = ra_sum(g,m,pole,4:6) + flux*[1.d0, cos(phi), sin(phi)]
+              if(m == 1) ra_sum(g,m,pole,7) = ra_sum(g,m,pole,7) &
+                + psb(igrid)%ws(i,j,k,3)*psb(igrid)%surfaceC(i,j,k,3)
             end do
           end do
         end do
@@ -584,6 +602,14 @@ contains
   !> setup that holds the field there (zero tangential E on the boundary edges) then
   !> holds its averaged value. The cell-centred field of the rows whose faces changed
   !> follows from the faces.
+  !>
+  !> Before that, after a stage, the field-loop damping (eq. 14): an electric field on the
+  !> axis, E_r = -A_fix <Phi_phi>, one value for the whole ring, with <Phi_phi> the mean
+  !> flux through the phi faces of row 1 at that r. Its circulation changes every phi face
+  !> of row 1 by the same flux, Phi_phi -> Phi_phi - A_fix <Phi_phi>, so that A_fix = 1
+  !> removes the ring's mean B_phi, a loop of field around the axis. Both phi faces of a
+  !> cell of row 1 change by the same flux and its face on the axis has no area, so div B
+  !> is kept.
   subroutine ring_average_field_block(igrid, s)
     use mod_global_parameters
     use mod_physics, only: phys_face_to_center
@@ -610,6 +636,20 @@ contains
 
     do pole = 1, 2
       if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+
+      if(ra_damping) then
+        j = ring_average_row_index(pole, 1)
+        do i = ixMlo1, ixMhi1
+          g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
+          mean = ring_average_afix*ra_sum(g, 1, pole, 7)/n_ring
+          ! The face below the first cell too, shared with the neighbour, which makes the
+          ! same change to its copy. The phi faces of a ring at one r have one area.
+          do k = ixMlo3 - 1, ixMhi3
+            s%ws(i,j,k,3) = s%ws(i,j,k,3) - mean/s%surfaceC(i,j,k,3)
+          end do
+        end do
+      end if
+
       do m = 1, nrows
         j = ring_average_row_index(pole, m)
         jf = j

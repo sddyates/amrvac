@@ -835,7 +835,7 @@ contains
     end if
 
     ! Ring average beside a polar axis: block-local, so before the ghost cells are filled
-    if(ring_average) call ring_average_fluid(psb)
+    if(ring_average) call ring_average_fluid(psb, stage=.true.)
 
     ! For all grids: fill ghost cells
     call getbc(qt+qdt,qdt,psb,iwstart,nwgc)
