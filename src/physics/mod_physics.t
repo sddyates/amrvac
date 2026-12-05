@@ -45,6 +45,10 @@ module mod_physics
   !> exclude Maxwell stress flux from momentum flux (use hydrodynamic momentum flux) for conservation fix at coarse-fine block boundaries to avoid abnormal large velocity there in strong magnetic field
   logical :: phys_hd_mom_conserve_fix = .false.
 
+  !> Constrained transport on a polar axis: E_r has one value for every phi there, so
+  !> the phi faces of the row beside the axis may change by one flux for the whole ring
+  logical :: phys_ct_axis_one_er = .false.
+
   !> String describing the physics type of the simulation
   character(len=name_len) :: physics_type = ""
 

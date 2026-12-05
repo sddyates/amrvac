@@ -273,6 +273,8 @@ contains
         use mod_global_parameters
         use mod_physics, only: phys_get_cmax, &
                                phys_get_tcutoff,phys_get_auxiliary, phys_to_primitive
+        use mod_ring_average, only: ring_average, ring_average_courant, ra_dim_phi, &
+                                    ring_average_chunk_width
   
         integer, intent(in) :: ixI^L, ixO^L
         double precision, intent(in) :: x(ixI^S,1:ndim)
@@ -280,7 +282,7 @@ contains
         double precision, intent(inout) :: w(ixI^S,1:nw), dtnew, cmax_mype
   
         double precision :: courantmax, dxinv(1:ndim), courantmaxtot, courantmaxtots
-        double precision :: cmax(ixI^S), cmaxtot(ixI^S), wprim(ixI^S,1:nw)
+        double precision :: cmax(ixI^S), cmaxtot(ixI^S), wprim(ixI^S,1:nw), dsc(ixI^S)
         double precision :: tco_local, Tmax_local
         double precision :: dtnewphys
         integer :: idims
@@ -330,10 +332,14 @@ contains
             do idims=1,ndim
               call phys_get_cmax(wprim,x,ixI^L,hxO^L,idims,cmax)
               if(need_global_cmax) cmax_mype = max(cmax_mype,maxval(cmax(ixO^S)))
+              ! the chunk width in phi in the rows of a ring average
+              dsc(ixI^S)=block%ds(ixI^S,idims)
+              if(ring_average .and. ring_average_courant .and. idims==ra_dim_phi) &
+                call ring_average_chunk_width(block%igrid,ixI^L,dsc)
               if(idims==1) then
-                cmaxtot(hxO^S)=cmax(hxO^S)/block%ds(hxO^S,idims)
+                cmaxtot(hxO^S)=cmax(hxO^S)/dsc(hxO^S)
               else
-                cmaxtot(hxO^S)=cmaxtot(hxO^S)+cmax(hxO^S)/block%ds(hxO^S,idims)
+                cmaxtot(hxO^S)=cmaxtot(hxO^S)+cmax(hxO^S)/dsc(hxO^S)
               end if
             end do
           end if
@@ -359,7 +365,11 @@ contains
             do idims=1,ndim
               call phys_get_cmax(wprim,x,ixI^L,ixO^L,idims,cmax)
               if(need_global_cmax) cmax_mype = max(cmax_mype,maxval(cmax(ixO^S)))
-              courantmax=max(courantmax,maxval(cmax(ixO^S)/block%ds(ixO^S,idims)))
+              ! the chunk width in phi in the rows of a ring average
+              dsc(ixI^S)=block%ds(ixI^S,idims)
+              if(ring_average .and. ring_average_courant .and. idims==ra_dim_phi) &
+                call ring_average_chunk_width(block%igrid,ixI^L,dsc)
+              courantmax=max(courantmax,maxval(cmax(ixO^S)/dsc(ixO^S)))
               courantmaxtot=courantmaxtot+courantmax
             end do
           end if
@@ -378,7 +388,11 @@ contains
             do idims=1,ndim
               call phys_get_cmax(wprim,x,ixI^L,ixO^L,idims,cmax)
               if(need_global_cmax) cmax_mype = max(cmax_mype,maxval(cmax(ixO^S)))
-              courantmax=max(courantmax,maxval(cmax(ixO^S)/block%ds(ixO^S,idims)))
+              ! the chunk width in phi in the rows of a ring average
+              dsc(ixI^S)=block%ds(ixI^S,idims)
+              if(ring_average .and. ring_average_courant .and. idims==ra_dim_phi) &
+                call ring_average_chunk_width(block%igrid,ixI^L,dsc)
+              courantmax=max(courantmax,maxval(cmax(ixO^S)/dsc(ixO^S)))
             end do
           end if
           ! courantmax='max(c/dx)'

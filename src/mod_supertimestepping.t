@@ -36,6 +36,7 @@ module mod_supertimestepping
   public :: sts_add_source
   public :: set_dt_sts_ncycles
   public :: sts_diag_values
+  public :: sts_after_cycle
   !> Counts STS applications (one per term per call of sts_add_source), so a term can
   !> tell the first stage of an application from the later ones
   integer, public :: sts_app_id = 0
@@ -113,6 +114,14 @@ module mod_supertimestepping
       double precision,intent(in) :: dt
     end subroutine subr3
 
+    !>hook called after each cycle, on the state it produced, before its ghost cells
+    !>are filled: the variables iw_start to iw_end of the term
+    subroutine subr_cycle(psb, iw_start, iw_end)
+      use mod_global_parameters
+      type(state), target :: psb(max_blocks)
+      integer, intent(in) :: iw_start, iw_end
+    end subroutine subr_cycle
+
     !>sts_get_ncycles 
     function subr4(dt,dtnew,dt_modified) result(s)
       double precision,intent(in) :: dtnew
@@ -166,6 +175,8 @@ module mod_supertimestepping
   !make the difference between the two STS methods implemented
   procedure (subr3), pointer :: sts_add_source
   procedure (subr4), pointer :: sts_get_ncycles
+  !> Called after every cycle of every term, if associated (the ring average sets it)
+  procedure (subr_cycle), pointer :: sts_after_cycle => null()
 
 contains
 
@@ -654,6 +665,7 @@ contains
           end do
           !$OMP END PARALLEL DO
         end if
+        if(associated(sts_after_cycle)) call sts_after_cycle(ps,temp%startVar,temp%endVar)
 
         if(temp%nflux>temp%nwbc.and.temp%s==j) then
           ! include the changed no-need-ghost-update variables in the last getbc
@@ -904,6 +916,7 @@ contains
         end do
         !$OMP END PARALLEL DO
       end if
+      if(associated(sts_after_cycle)) call sts_after_cycle(ps1,temp%startVar,temp%endVar)
       if(temp%nflux>temp%nwbc.and.temp%s==1) then
         ! include the changed no-need-ghost-update variables in the last getbc
         type_send_srl=>temp%type_send_srl_sts_2
@@ -998,6 +1011,7 @@ contains
           end do
         !$OMP END PARALLEL DO
         end if
+        if(associated(sts_after_cycle)) call sts_after_cycle(tmpPs2,temp%startVar,temp%endVar)
 
         if(temp%nflux>temp%nwbc.and.temp%s==j) then
           ! include the changed no-need-ghost-update variables in the last getbc

@@ -26,6 +26,7 @@ program amrvac
   use mod_comm_lib, only: comm_start, comm_finalize,mpistop
   use mod_escape_probability, only: escape_prob_compute_colmass
   use mod_rt_sc_slab, only: rt_sc_solve, rt_sc_active
+  use mod_ring_average, only: ring_average, ring_average_fluid
 
 
   double precision :: time0, time_in
@@ -196,6 +197,13 @@ program amrvac
   ! an interface to allow user to do special things before the main loop
   if (associated(usr_before_main_loop)) &
        call usr_before_main_loop()
+
+  ! Ring average beside a polar axis: the state the first step starts from
+  if (ring_average) then
+     call ring_average_fluid(ps)
+     call getbc(global_time,0.d0,ps,iwstart,nwgc)
+     call prepare_eos_w_fields(ps)
+  end if
 
   ! do time integration of all grids on all levels
   call timeintegration()

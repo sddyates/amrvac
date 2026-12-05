@@ -294,6 +294,9 @@ contains
     !where                      tc_k_para_i=tc_k_para*B_i**2/B**2
     !and                        T=p/rho
     use mod_global_parameters
+    use mod_ring_average, only: ring_average, ring_average_sts, ring_average_sts_limit, &
+                                ra_dim_phi, ring_average_conduction_factor, &
+                                ring_average_chunk_mean
 
     type(tc_fluid), intent(in)  ::  fl
     integer, intent(in) :: ixI^L, ixO^L
@@ -309,6 +312,9 @@ contains
     ! dt_diagnose: the cell that sets the limit of each direction
     double precision :: rate(ixO^S), maxrate_lim
     integer          :: iloc(1:ndim), ixl^D, idims_lim
+    ! ring average: the cells per chunk, and the rate along phi from the chunk width
+    double precision :: chunkfac(ixI^S), rate_ring(ixI^S)
+    logical          :: on_chunks
 
 
     ! B
@@ -376,10 +382,23 @@ contains
       end if
     end if
 
+    on_chunks=ring_average .and. ring_average_sts
+    if(on_chunks) call ring_average_conduction_factor(block%igrid,ixI^L,chunkfac)
+
     dtnew=bigdouble
     do idims=1,ndim
       ! approximate thermal conduction flux: tc_k_para_i/rho/dx*B_i**2/B**2
       maxtmp2=maxval(tmp(ixO^S)*mf(ixO^S,idims)**2/(rho(ixO^S)*block%ds(ixO^S,idims)**2))
+      ! Ring average: along phi in the averaged rows the chunk is the cell, of width
+      ! N_c ds; with ring_average_sts_limit = 'mean' the rate is then averaged over the
+      ! chunk, whose T and rho are already uniform after each average.
+      if(on_chunks .and. idims==ra_dim_phi) then
+        rate_ring(ixO^S)=tmp(ixO^S)*mf(ixO^S,idims)**2 &
+          /(rho(ixO^S)*(block%ds(ixO^S,idims)*chunkfac(ixO^S))**2)
+        if(trim(ring_average_sts_limit)=='mean') &
+          call ring_average_chunk_mean(block%igrid,ixI^L,rate_ring)
+        maxtmp2=maxval(rate_ring(ixO^S))
+      end if
       ! dt< dx_idim**2/((gamma-1)*tc_k_para_i/rho*B_i**2/B**2)
       dtdiff_tcond=1.d0/(tc_gamma_1*maxtmp2+smalldouble)
       ! limit the time step
@@ -393,6 +412,7 @@ contains
         dt_diag_cell(4+idims)=dtdiff_tcond
         ! The same expression as maxtmp2, kept as an array for its location.
         rate(ixO^S)=tmp(ixO^S)*mf(ixO^S,idims)**2/(rho(ixO^S)*block%ds(ixO^S,idims)**2)
+        if(on_chunks .and. idims==ra_dim_phi) rate(ixO^S)=rate_ring(ixO^S)
         if(maxtmp2>maxrate_lim) then
           maxrate_lim=maxtmp2
           idims_lim=idims
@@ -409,6 +429,8 @@ contains
       dt_diag_cell(9)=rho(ixl^D)*unit_density
       dt_diag_cell(10:9+ndir)=mf(ixl^D,1:ndir)
       dt_diag_cell(13:12+ndim)=block%ds(ixl^D,1:ndim)
+      ! the width the limit used: along phi in the averaged rows, the chunk
+      if(on_chunks) dt_diag_cell(12+ra_dim_phi)=block%ds(ixl^D,ra_dim_phi)*chunkfac(ixl^D)
       dt_diag_cell(16)=tmp(ixl^D)
     end if
   end function get_tc_dt_mhd
@@ -964,6 +986,8 @@ contains
   end subroutine set_source_tc_mhd
   subroutine set_source_tc_mhd_geo(ixI^L,ixO^L,w,x,fl,qvec,rho,Te,alpha)
     use mod_global_parameters
+    use mod_ring_average, only: ring_average, ring_average_sts, ra_sts_control, ra_dim_phi, &
+                                ring_average_conduction_factor
     integer, intent(in) :: ixI^L, ixO^L
     double precision, intent(in) ::  x(ixI^S,1:ndim)
     double precision, intent(in) ::  w(ixI^S,1:nw)
@@ -978,6 +1002,7 @@ contains
     double precision, dimension(ixI^S) :: ka,kaf,ke,kef,qdd,Bnorm
     double precision :: minq,maxq,qd(ixI^S,2**(ndim-1)), blocal(ndir)
     integer :: idims,idir,ix^D,ix^L,ixC^L,ixA^L,ixB^L
+    double precision :: chunkfac(ixI^S)
 
     ix^L=ixO^L^LADD1;
     if(fl%tc_saturate) call tc_sat_rho(ixI^L,w,x,fl,rho,rhos)
@@ -1087,6 +1112,16 @@ contains
       ixBmax^D=ixmax^D-kr(idims,^D);
       call gradientF(Te,x,ixI^L,ixB^L,idims,gradT(ixI^S,idims))
     end do
+    ! Ring average (mod_ring_average, ring_average_sts): in the averaged rows T is uniform
+    ! over each chunk, so the gradient along phi is zero inside a chunk; across the face
+    ! between two chunks it is taken over the chunk spacing, N_c cells, not one cell.
+    ! Every gradient below, the transverse ones at the corners included, comes from gradT.
+    if(ring_average .and. ring_average_sts .and. .not.ra_sts_control) then
+      call ring_average_conduction_factor(block%igrid,ixI^L,chunkfac)
+      ixBmin^D=ixmin^D;
+      ixBmax^D=ixmax^D-kr(ra_dim_phi,^D);
+      gradT(ixB^S,ra_dim_phi)=gradT(ixB^S,ra_dim_phi)/chunkfac(ixB^S)
+    end if
     if(fl%tc_constant) then
       if(fl%tc_perpendicular) then
         ka(ixC^S)=fl%tc_k_para-fl%tc_k_perp

@@ -17,6 +17,7 @@ have physics-independent class and physics-dependent class. The physics-independ
 * @ref par_boundlist Boundary conditions
 * @ref par_meshlist Mesh-related settings (e.g. domain size, refinement)
 * @ref par_paramlist Time-step parameters
+* @ref par_ringaveragelist Ring average beside a polar axis
 
 The default parameter values in these namelists are set in
 `src/amrvacio/mod_input_output.t`, look at the subroutine `read_par_files` for
@@ -935,6 +936,74 @@ it, its position, the explicit `dt` of each direction in that block, its tempera
 density in g cm^-3, field direction, cell widths and parallel conductivity. The header lines,
 which start with `#`, name the columns; `1e99` marks a limit that is not active. It changes no
 result: the snapshots are the same with it on and off.
+
+## Ring average list {#par_ringaveragelist}
+
+    &ring_average_list
+      ring_average= F | T
+      ring_average_chunks= 'auto' | 'block' | 'halving'
+      ring_average_rows= INTEGER
+      ring_average_ring1= INTEGER
+      ring_average_energy= 'total' | 'pressure'
+      ring_average_fourier= T | F
+      ring_average_sts= T | F
+      ring_average_sts_limit= 'mean' | 'cell'
+      ring_average_afix= DOUBLE
+      ring_average_courant= T | F
+    /
+
+Beside a polar axis the cells are narrow in phi, and they set the Courant step and the
+explicit limit of thermal conduction. With `ring_average=T` (default `F`) the module
+`mod_ring_average` replaces the cells of the rows beside each axis by chunks of `N_c` cells
+in phi, after Zhang et al. (2019, J. Comput. Phys. 376, 276, doi:10.1016/j.jcp.2018.08.020):
+after every stage of the time integrator, and once before the first step, every chunk takes
+the volume mean of the conserved variables, so the limits can be set by the chunk width
+`N_c ds_phi` instead of the cell width. The axis is found from the `'pole'` boundaries:
+theta = 0 or pi in spherical geometry, r = 0 in polar and cylindrical geometry. Phi must be
+a resolved dimension.
+
+Chunks never cross a block, so the averaging needs no communication: `N_c` divides the
+block's size in phi, and the rows stop one short of the block's size normal to the axis.
+Spherical runs need at least two blocks in theta at the base level. The layout is printed
+at the start.
+
+* **ring_average_chunks** sets the cells per chunk of each row. **'auto'** (default) is
+  eq. 8 of the paper: in row `m` from the axis, the largest divisor `N_c` of the block's
+  size in phi with `(2m-1) N_c dphi/2 <= 1`, so that the chunks are no wider in phi than
+  the cells are normal to the axis; it needs a uniform grid normal to the axis and is set
+  for every AMR level. **'block'** puts the block's size in phi in `ring_average_rows` rows
+  (default 4). **'halving'** puts `ring_average_ring1` cells (a power of 2, no default) in
+  row 1 and halves them each row, as PLUTO does.
+* **ring_average_energy** sets what the average keeps of the energy. The pressure is made
+  uniform over each chunk while each cell keeps its own magnetic energy. With **'total'**
+  (default) the chunk keeps its total energy, so magnetic energy removed by the average
+  becomes heat; with **'pressure'** the chunk keeps the volume mean of the pressure, and
+  total energy is not conserved.
+* With constrained transport (`typedivbfix='ct'`, 3-D spherical only) the magnetic field
+  is averaged through its face fluxes: the fluxes through the r and theta faces are averaged
+  over each chunk by edge electric fields along phi, and the phi faces follow from Faraday's
+  law, so div B is kept in every cell. With **ring_average_fourier=T** (default) the
+  `m = 0, 1` parts of the fluxes around each ring are removed first and added back
+  (eqs. 15-18), which keeps a field that crosses the axis, such as a uniform one; it needs
+  phi over the whole circle and the blocks on each pole at one AMR level. Without CT the
+  field is averaged by volume like the other variables.
+* **ring_average_afix** (default 0.5) removes loops of field around the axis under CT: after
+  every stage the flux through each phi face of the row beside the axis changes by
+  `-ring_average_afix` times its mean around the ring, which is one radial electric field on
+  the axis edge (eq. 14), so div B is kept. 0 switches it off. It needs `ct_axis_er='zero'`
+  or `'mean'` in `&mhd_list`.
+* **ring_average_courant=T** (default) takes the Courant step in phi from the chunk width in
+  the averaged rows (eq. 7).
+* **ring_average_sts=T** (default) couples the chunks to super-time-stepping of thermal
+  conduction: the explicit limit is taken from the chunk width, the temperature gradient in
+  phi from the spacing of the chunks, and every chunk is averaged again after each STS
+  cycle. It acts on the field-aligned MHD conduction in non-Cartesian geometry
+  (`mod_thermal_conduction`); hydrodynamic conduction keeps the limit from the cell width.
+  **ring_average_sts_limit** takes the state for that limit from the chunk mean
+  (**'mean'**, default) or from each cell (**'cell'**).
+
+Every chunk holds one value, with no reconstruction inside it, so structure in phi finer than
+the chunk is lost in the averaged rows.
 
 # Physics-dependent Namelists {#par_pdpnamelists}
 

@@ -22,6 +22,7 @@ contains
     use mod_init_datafromfile, only: read_data_init
     use mod_comm_lib, only: init_comm_types
     use mod_eos, only: eos
+    use mod_ring_average, only: ring_average_init
 
     if (initialized_already) return
 
@@ -32,6 +33,8 @@ contains
     call read_par_files()
     call initialize_vars()
     call init_comm_types()
+    ! needs the grid (poleB, ng^D, refine_max_level) that initialize_vars sets
+    call ring_average_init()
 
     ! Possibly load boundary condition data or initial data
     call bc_data_init()
