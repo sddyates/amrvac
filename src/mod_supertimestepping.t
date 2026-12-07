@@ -180,6 +180,12 @@ module mod_supertimestepping
 
 contains
 
+  !> Whether sts_after_cycle is set; through a function because gfortran 13.2 rejects
+  !> associated(sts_after_cycle) inline in sts_add_source1
+  logical function sts_has_after_cycle()
+    sts_has_after_cycle = associated(sts_after_cycle)
+  end function sts_has_after_cycle
+
   !> Initialize sts module
   subroutine sts_init()
     use mod_global_parameters
@@ -665,7 +671,7 @@ contains
           end do
           !$OMP END PARALLEL DO
         end if
-        if(associated(sts_after_cycle)) call sts_after_cycle(ps,temp%startVar,temp%endVar)
+        if(sts_has_after_cycle()) call sts_after_cycle(ps,temp%startVar,temp%endVar)
 
         if(temp%nflux>temp%nwbc.and.temp%s==j) then
           ! include the changed no-need-ghost-update variables in the last getbc
@@ -916,7 +922,7 @@ contains
         end do
         !$OMP END PARALLEL DO
       end if
-      if(associated(sts_after_cycle)) call sts_after_cycle(ps1,temp%startVar,temp%endVar)
+      if(sts_has_after_cycle()) call sts_after_cycle(ps1,temp%startVar,temp%endVar)
       if(temp%nflux>temp%nwbc.and.temp%s==1) then
         ! include the changed no-need-ghost-update variables in the last getbc
         type_send_srl=>temp%type_send_srl_sts_2
@@ -1011,7 +1017,7 @@ contains
           end do
         !$OMP END PARALLEL DO
         end if
-        if(associated(sts_after_cycle)) call sts_after_cycle(tmpPs2,temp%startVar,temp%endVar)
+        if(sts_has_after_cycle()) call sts_after_cycle(tmpPs2,temp%startVar,temp%endVar)
 
         if(temp%nflux>temp%nwbc.and.temp%s==j) then
           ! include the changed no-need-ghost-update variables in the last getbc
