@@ -287,7 +287,7 @@ contains
          logflag,tfixgrid,itfixgrid,ditregrid, &
          lb_diagnose,lb_automatic,lb_interval,lb_alpha,lb_max_block_ratio
     namelist /paramlist/  courantpar, dtpar, dtdiffpar, &
-         typecourant, slowsteps, dt_diagnose
+         typecourant, slowsteps, dt_diagnose, ditdiagnose
 
     namelist /emissionlist/ filename_euv,wavelength,&
           filename_sxr,emin_sxr,emax_sxr,&
@@ -1750,6 +1750,7 @@ contains
     if (ditregrid>1) then
        if(mype==0)print*,'Note, Grid is reconstructed once every',ditregrid,'iterations'
     end if
+    if (ditdiagnose<1) call mpistop("ditdiagnose must be at least 1")
 
 
     do islice=1,nslices

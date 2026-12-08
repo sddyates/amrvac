@@ -30,6 +30,10 @@ contains
     double precision :: dt_before_sts
     double precision :: pair_mype(2), pair_min(2)
 
+    ! Every limit is recorded only at the steps that write a row of dt_diag.log.
+    ! it is the same on every rank, so the collectives below stay matched.
+    dt_diag_step = dt_diagnose .and. mod(it, ditdiagnose) == 0
+
     dtcour_mype = bigdouble
     dtphys_mype = bigdouble
     dtusr_mype  = bigdouble
@@ -51,7 +55,7 @@ contains
         call getdt_courant_and_phys(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x,&
              cmax_mype)
         dtnew=min(dtnew,qdtnew)
-        if (dt_diagnose) then
+        if (dt_diag_step) then
           !$OMP CRITICAL(dt_diag_courant)
           if (dtcour_blk<dtcour_mype) then
             dtcour_mype = dtcour_blk
@@ -67,7 +71,7 @@ contains
         if (associated(usr_get_dt)) then
            call usr_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
            dtnew          = min(dtnew,qdtnew)
-           if (dt_diagnose) then
+           if (dt_diag_step) then
              !$OMP CRITICAL(dt_diag_usr)
              dtusr_mype = min(dtusr_mype,qdtnew)
              !$OMP END CRITICAL(dt_diag_usr)
@@ -111,7 +115,7 @@ contains
        dt=dtmin_mype
     end if
 
-    if (dt_diagnose) then
+    if (dt_diag_step) then
        ! The rank holding the cell that sets the Courant limit sends its position.
        pair_mype(1) = dtcour_mype
        pair_mype(2) = dble(mype)
@@ -131,11 +135,11 @@ contains
        end do
        if(dtmax > smalldouble)then
          dt=min(dt,dtmax)
-         if (dt_diagnose) dtout_g = dtmax
+         if (dt_diag_step) dtout_g = dtmax
        else
          ! dtmax=0 means dtsave is divisible by global_time
          dt=min(dt,minval(dtsave(1:nfile)))
-         if (dt_diagnose) dtout_g = minval(dtsave(1:nfile))
+         if (dt_diag_step) dtout_g = minval(dtsave(1:nfile))
        end if
     end if
     dt_before_sts = dt
@@ -164,7 +168,7 @@ contains
         endif
       endif
     endif
-    if (dt_diagnose) call write_dt_diag()
+    if (dt_diag_step) call write_dt_diag()
   
     ! global Lax-Friedrich finite difference flux splitting needs fastest wave-speed
     ! so does GLM: 
@@ -399,7 +403,7 @@ contains
           if (courantmax>smalldouble) dtnew=min(dtnew,courantpar/courantmax)
         end select
 
-        if (dt_diagnose) then
+        if (dt_diag_step) then
           ! dtnew holds only the Courant limit here. With maxsum the cell is the one
           ! with the largest summed c/ds; otherwise the block centre stands for it.
           dtcour_blk = dtnew
@@ -414,7 +418,7 @@ contains
 
        call phys_get_dt(wprim,ixI^L,ixO^L,dtnewphys,dx^D,x)
        dtnew=min(dtnew,dtnewphys)
-       if (dt_diagnose) dtphys_blk = dtnewphys
+       if (dt_diag_step) dtphys_blk = dtnewphys
 
       end subroutine getdt_courant_and_phys
   end subroutine setdt

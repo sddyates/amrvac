@@ -268,8 +268,17 @@ module mod_global_parameters
 
   !> Time-step diagnostic toggle (off by default). When .true., rank 0 writes
   !> every limit on dt (Courant, physics, user, output time, and each STS
-  !> term's explicit dt and cycle count) to <basename>dt_diag.log every step.
+  !> term's explicit dt and cycle count) to <basename>dt_diag.log every
+  !> ditdiagnose steps.
   logical :: dt_diagnose = .false.
+
+  !> dt_diagnose: write a row at the steps it that are multiples of ditdiagnose.
+  integer :: ditdiagnose = 1
+
+  !> dt_diagnose at this step: set by setdt from dt_diagnose and ditdiagnose,
+  !> and tested by the routines that record the limits, so that the steps
+  !> without a row cost nothing.
+  logical :: dt_diag_step = .false.
 
   !> dt_diagnose: the cell that limits the explicit dt of a parabolic term in the
   !> block just examined, written by that term's dt routine (only thermal conduction

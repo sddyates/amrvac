@@ -403,7 +403,7 @@ contains
       dtdiff_tcond=1.d0/(tc_gamma_1*maxtmp2+smalldouble)
       ! limit the time step
       dtnew=min(dtnew,dtdiff_tcond)
-      if(dt_diagnose) then
+      if(dt_diag_step) then
         if(idims==1) then
           dt_diag_cell(2:15)=0.0d0
           dt_diag_cell(5:7)=bigdouble
@@ -422,7 +422,7 @@ contains
       end if
     end do
     dtnew=dtnew/dble(ndim)
-    if(dt_diagnose) then
+    if(dt_diag_step) then
       dt_diag_cell(1)=dble(idims_lim)
       dt_diag_cell(2:1+ndim)=x(ixl^D,1:ndim)
       dt_diag_cell(8)=Te(ixl^D)*unit_temperature

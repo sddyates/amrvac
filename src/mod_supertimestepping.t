@@ -428,11 +428,11 @@ contains
          ! end maybe the following global variables are needed in get_dt!!!!!!!
          dx^D=rnode(rpdx^D_,igrid);
          ! A term whose dt routine does not fill dt_diag_cell reports zeros.
-         if(dt_diagnose) dt_diag_cell=0.0d0
+         if(dt_diag_step) dt_diag_cell=0.0d0
          dtblock=sts_dtpar * temp%sts_getdt(ps(igrid)%w,ixG^LL,ixM^LL,dx^D,ps(igrid)%x)
          ! The location is only kept for the diagnostic; the comparison is
          ! made before the min so that it sees the old minimum.
-         if(dt_diagnose .and. dtblock<dtmin_mype) then
+         if(dt_diag_step .and. dtblock<dtmin_mype) then
            !$OMP CRITICAL(sts_diag_loc)
            ^D&xblock_mype(^D)=0.5d0*(rnode(rpxmin^D_,igrid)+rnode(rpxmax^D_,igrid));
            cell_mype=dt_diag_cell
@@ -446,7 +446,7 @@ contains
 
       !print*, "NCYCLES ", temp%s, dt_modified2, my_dt, dtnew
       temp%dt_expl = dtnew
-      if(dt_diagnose) then
+      if(dt_diag_step) then
         temp%dt_capped = dt_modified2
         ! The rank that holds the limiting block sends its centre to all.
         pair_mype(1) = dtmin_mype
