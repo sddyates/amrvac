@@ -29,7 +29,9 @@
 !>   ring_average_afix       field-loop damping on the axis, eq. 14 (default 0.5)
 !>   ring_average_courant    the Courant step from the chunk width in phi (default .true.)
 !>   ring_average_rec        profile within each chunk after the average, 'flat' (default)
-!>                           or 'linear' (Zhang et al. section 2.1, the cells rewritten)
+!>                           or 'linear' (Zhang et al. section 2.1, the cells rewritten);
+!>                           with 'linear' the STS average keeps T uniform over each chunk,
+!>                           not the internal energy, so p takes the relative slope of rho
 !>   ring_average_ct_rec     the same for the face fluxes under CT (default 'flat')
 !>   ring_average_limiter    slope of the linear profile over the chunk means, 'vanleer'
 !>                           (default), 'minmod' or 'mc'
@@ -60,6 +62,9 @@ module mod_ring_average
   integer, public          :: ra_flat_fallbacks = 0
   !> ring_average_limiter as a number: 1 van Leer, 2 minmod, 3 MC
   integer :: ra_limiter = 1
+  !> Whether the STS average makes T uniform over each chunk (ring_average_rec = 'linear')
+  !> rather than the internal energy
+  logical :: ra_sts_temperature = .false.
   !> For tests only, set from a setup's code, not the par file: the conduction limit from
   !> the chunk width as with ring_average_sts, but cell-scale gradients in phi and no
   !> average after each cycle, the control that should be unstable
@@ -120,7 +125,7 @@ contains
     use mod_global_parameters
     use mod_geometry, only: coordinate, spherical, cylindrical
     use mod_comm_lib, only: mpistop
-    use mod_supertimestepping, only: sts_after_cycle
+    use mod_supertimestepping, only: sts_after_cycle, sts_before_cycles
     use mod_physics, only: phys_ct_axis_one_er
 
     integer          :: bnx(ndim), dnx(ndim), level, row_cap, m, nc
@@ -218,6 +223,12 @@ contains
 
     ! The thermal energy of each chunk averaged after every cycle of super time stepping
     if(ring_average_sts) sts_after_cycle => ring_average_sts_cycle
+    ! With rho linear within a chunk, a uniform internal energy would leave T = p/rho as a
+    ! sawtooth, and the conduction's gradient across a chunk edge, taken between the two
+    ! end cells over N_c cells, assumes T uniform over each chunk. So T is made uniform,
+    ! from before the first cycle on.
+    ra_sts_temperature = ring_average_sts .and. trim(ring_average_rec) == 'linear'
+    if(ra_sts_temperature) sts_before_cycles => ring_average_sts_before
 
     allocate(ra_csize(row_cap, refine_max_level), ra_rows(refine_max_level))
     ra_csize = 1
@@ -272,8 +283,9 @@ contains
         ', sts_limit = ', trim(ring_average_sts_limit)
       write(unitterm,'(a,es10.3,a,l1)') '   afix = ', ring_average_afix, &
         ', courant = ', ring_average_courant
-      write(unitterm,'(a,a,a,a,a,a)') '   rec = ', trim(ring_average_rec), &
-        ', ct_rec = ', trim(ring_average_ct_rec), ', limiter = ', trim(ring_average_limiter)
+      write(unitterm,'(a,a,a,a,a,a,a,l1)') '   rec = ', trim(ring_average_rec), &
+        ', ct_rec = ', trim(ring_average_ct_rec), ', limiter = ', trim(ring_average_limiter), &
+        ', sts T uniform over chunks = ', ra_sts_temperature
       write(unitterm,'(a,i0,a,i0,a,i0)') '   axis normal to dimension ', ra_dim_row, &
         ', phi dimension ', ra_dim_phi, ', rows at most ', row_cap
       wide = .false.
@@ -1248,7 +1260,7 @@ contains
   !> one cell in phi, which the conduction limit from the chunk width needs.
   subroutine ring_average_sts_cycle(psb, iw_start, iw_end)
     use mod_global_parameters
-    use mod_variables, only: iw_mag
+    use mod_variables, only: iw_mag, iw_e
 
     type(state), target :: psb(max_blocks)
     integer, intent(in) :: iw_start, iw_end
@@ -1262,6 +1274,10 @@ contains
                ring_average_block_on_pole(igrid, 2))) cycle
       do iw = iw_start, iw_end
         if(stagger_grid .and. any(iw_mag(:) == iw)) cycle
+        if(ra_sts_temperature .and. iw == iw_e) then
+          call ra_uniform_temperature(igrid, psb(igrid)%w)
+          cycle
+        end if
         q(ixG^T) = psb(igrid)%w(ixG^T,iw)
         call ring_average_chunk_mean(igrid, ixG^LL, q)
         psb(igrid)%w(ixM^T,iw) = q(ixM^T)
@@ -1269,6 +1285,60 @@ contains
     end do
 
   end subroutine ring_average_sts_cycle
+
+  !> Before the first cycle of super time stepping (the hook sts_before_cycles, set only
+  !> with ring_average_rec = 'linear'): make T uniform over every chunk, as each cycle
+  !> leaves it, so that the first cycle also sees the chunks as cells. The caller fills
+  !> the ghost cells.
+  subroutine ring_average_sts_before(psb, iw_start, iw_end)
+    use mod_global_parameters
+    use mod_variables, only: iw_e
+
+    type(state), target :: psb(max_blocks)
+    integer, intent(in) :: iw_start, iw_end
+    integer             :: iigrid, igrid
+
+    if(ra_sts_control) return
+    if(iw_e < iw_start .or. iw_e > iw_end) return
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      if(ra_rows(node(plevel_,igrid)) == 0) cycle
+      if(.not.(ring_average_block_on_pole(igrid, 1) .or. &
+               ring_average_block_on_pole(igrid, 2))) cycle
+      call ra_uniform_temperature(igrid, psb(igrid)%w)
+    end do
+
+  end subroutine ring_average_sts_before
+
+  !> Make e/rho uniform over each chunk of a block, keeping the chunk's sum of V e:
+  !> e_k = rho_k sum(V e)/sum(V rho). During the STS cycles e is the internal energy,
+  !> p/(gamma-1), so with one Rfactor T = p/(Rfactor rho) is uniform over the chunk and
+  !> p follows the profile of rho.
+  subroutine ra_uniform_temperature(igrid, w)
+    use mod_global_parameters
+    use mod_variables, only: iw_e, iw_rho
+
+    integer, intent(in)             :: igrid
+    double precision, intent(inout) :: w(ixG^T,1:nw)
+    double precision, allocatable   :: sum_e(:), sum_rho(:), e_per_rho(:)
+    integer :: chunk(ixG^T), n_chunks, c, ix^D
+
+    call ring_average_chunk_map(igrid, chunk, n_chunks)
+    allocate(sum_e(n_chunks), sum_rho(n_chunks), e_per_rho(n_chunks))
+    sum_e = 0.d0
+    sum_rho = 0.d0
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      sum_e(c) = sum_e(c) + ps(igrid)%dvolume(ix^D)*w(ix^D,iw_e)
+      sum_rho(c) = sum_rho(c) + ps(igrid)%dvolume(ix^D)*w(ix^D,iw_rho)
+    {end do\}
+    e_per_rho = sum_e/sum_rho
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c > 0) w(ix^D,iw_e) = w(ix^D,iw_rho)*e_per_rho(c)
+    {end do\}
+
+  end subroutine ra_uniform_temperature
 
   !> The cells per chunk of every cell of a block, ghost cells included, for thermal
   !> conduction on the chunk scale: 1 outside the averaged rows. Ghost cells along the

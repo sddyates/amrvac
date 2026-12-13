@@ -1018,8 +1018,13 @@ at the start.
   its sums, and no cell leaves the range of the neighbouring chunk means. The neighbouring
   means come from the ghost cells, so every stage fills them once more between the average
   and the profile; the grid in phi must be uniform and periodic, and the blocks on each pole
-  at one AMR level. Super-time-stepping still averages the internal energy flat after each
-  cycle.
+  at one AMR level. With `ring_average_sts=T`, super-time-stepping then makes the
+  temperature uniform over each chunk, before the first cycle and after each one, keeping
+  the chunk's internal energy: `e_k = rho_k sum(V e)/sum(V rho)`. The conduction across a
+  chunk edge, taken between the two end cells over the chunk spacing, needs the temperature
+  uniform over each chunk; a uniform internal energy with `rho` linear would leave a
+  sawtooth in the temperature. The pressure then takes the relative slope of `rho`, not its
+  own limited slope, so it may leave the range of the neighbouring chunk means.
 * **ring_average_ct_rec='linear'** (default `'flat'`) gives the same profile to the r and
   theta face fluxes under CT, to the part beyond their `m = 0, 1` part; div B is kept.
 * **ring_average_limiter** sets the slope of the profile from the differences `a` and `b`
