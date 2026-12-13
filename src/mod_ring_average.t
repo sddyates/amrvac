@@ -28,6 +28,11 @@
 !>   ring_average_sts_limit  state for the conduction limit, 'mean' (default) or 'cell'
 !>   ring_average_afix       field-loop damping on the axis, eq. 14 (default 0.5)
 !>   ring_average_courant    the Courant step from the chunk width in phi (default .true.)
+!>   ring_average_rec        profile within each chunk after the average, 'flat' (default)
+!>                           or 'linear' (Zhang et al. section 2.1, the cells rewritten)
+!>   ring_average_ct_rec     the same for the face fluxes under CT (default 'flat')
+!>   ring_average_limiter    slope of the linear profile over the chunk means, 'vanleer'
+!>                           (default), 'minmod' or 'mc'
 module mod_ring_average
   use mod_global_parameters, only: std_len
   implicit none
@@ -44,6 +49,17 @@ module mod_ring_average
   double precision, public :: ring_average_afix = 0.5d0
   !> The Courant step from the chunk width in phi in the averaged rows (eq. 7 of the paper)
   logical, public          :: ring_average_courant = .true.
+  character(len=std_len), public :: ring_average_rec = 'flat'
+  character(len=std_len), public :: ring_average_ct_rec = 'flat'
+  character(len=std_len), public :: ring_average_limiter = 'vanleer'
+  !> Whether a reconstruction pass follows each average: the caller fills the ghost cells
+  !> between ring_average_fluid and ring_average_reconstruct
+  logical, public          :: ring_average_linear = .false.
+  !> Chunks that ring_average_reconstruct left flat because a cell's pressure came out
+  !> zero or negative, summed over the run on every process
+  integer, public          :: ra_flat_fallbacks = 0
+  !> ring_average_limiter as a number: 1 van Leer, 2 minmod, 3 MC
+  integer :: ra_limiter = 1
   !> For tests only, set from a setup's code, not the par file: the conduction limit from
   !> the chunk width as with ring_average_sts, but cell-scale gradients in phi and no
   !> average after each cycle, the control that should be unstable
@@ -74,6 +90,8 @@ module mod_ring_average
   public :: ring_average_chunk_width
   public :: ring_average_conduction_factor
   public :: ring_average_chunk_mean
+  public :: ring_average_reconstruct
+  public :: ring_average_slope
 
 contains
 
@@ -85,7 +103,8 @@ contains
 
     namelist /ring_average_list/ ring_average, ring_average_chunks, ring_average_rows, &
       ring_average_ring1, ring_average_energy, ring_average_fourier, ring_average_sts, &
-      ring_average_sts_limit, ring_average_afix, ring_average_courant
+      ring_average_sts_limit, ring_average_afix, ring_average_courant, ring_average_rec, &
+      ring_average_ct_rec, ring_average_limiter
 
     do n = 1, size(files)
        open(unitpar, file=trim(files(n)), status="old")
@@ -160,6 +179,38 @@ contains
       call mpistop("ring_average_sts_limit must be 'mean' or 'cell'")
     end select
     if(ring_average_afix < 0.d0) call mpistop("ring_average_afix must not be negative")
+    select case(trim(ring_average_rec))
+    case('flat', 'linear')
+    case default
+      call mpistop("ring_average_rec must be 'flat' or 'linear'")
+    end select
+    select case(trim(ring_average_ct_rec))
+    case('flat')
+    case('linear')
+      if(.not.stagger_grid) call mpistop("ring_average_ct_rec = 'linear' needs CT")
+    case default
+      call mpistop("ring_average_ct_rec must be 'flat' or 'linear'")
+    end select
+    select case(trim(ring_average_limiter))
+    case('vanleer')
+      ra_limiter = 1
+    case('minmod')
+      ra_limiter = 2
+    case('mc')
+      ra_limiter = 3
+    case default
+      call mpistop("ring_average_limiter must be 'vanleer', 'minmod' or 'mc'")
+    end select
+    ring_average_linear = trim(ring_average_rec) == 'linear' .or. &
+      trim(ring_average_ct_rec) == 'linear'
+    ! The profile keeps each chunk's sum only if its cells have one volume, and the means
+    ! of the neighbouring chunks come from the ghost cells along phi.
+    if(ring_average_linear) then
+      if(stretched_dim(ra_dim_phi)) call mpistop( &
+        "ring_average_rec or _ct_rec = 'linear' needs a uniform grid in phi")
+      if(.not.periodB(ra_dim_phi)) call mpistop( &
+        "ring_average_rec or _ct_rec = 'linear' needs phi periodic")
+    end if
     ! The damping is one E_r on the axis for the whole ring; with ct_axis_er = 'none'
     ! the axis edges keep their own E_r.
     if(stagger_grid .and. ring_average_afix > 0.d0 .and. .not.phys_ct_axis_one_er) &
@@ -221,6 +272,8 @@ contains
         ', sts_limit = ', trim(ring_average_sts_limit)
       write(unitterm,'(a,es10.3,a,l1)') '   afix = ', ring_average_afix, &
         ', courant = ', ring_average_courant
+      write(unitterm,'(a,a,a,a,a,a)') '   rec = ', trim(ring_average_rec), &
+        ', ct_rec = ', trim(ring_average_ct_rec), ', limiter = ', trim(ring_average_limiter)
       write(unitterm,'(a,i0,a,i0,a,i0)') '   axis normal to dimension ', ra_dim_row, &
         ', phi dimension ', ra_dim_phi, ', rows at most ', row_cap
       wide = .false.
@@ -291,14 +344,14 @@ contains
 
   end function ring_average_row_index
 
-  !> Start ring sums of nq quantities: find the AMR level of the blocks on the poles,
-  !> which must be one level, and zero ra_sum.
-  subroutine ring_average_sums_begin(nq)
+  !> The AMR level of the blocks on the poles, which must be one level: the ring sums
+  !> need whole rings, and the linear profile needs the neighbours along phi of each block
+  !> at its own level, so that their ghost cells hold chunk means.
+  integer function ring_average_pole_level()
     use mod_global_parameters
     use mod_comm_lib, only: mpistop
 
-    integer, intent(in) :: nq
-    integer             :: iigrid, igrid, pole, levels(2), n_along, ngl(ndim), bnx(ndim)
+    integer :: iigrid, igrid, pole, levels(2)
 
     ! levels(1) is the highest level on a pole, levels(2) minus the lowest.
     levels = -huge(1)
@@ -312,7 +365,19 @@ contains
     call MPI_ALLREDUCE(MPI_IN_PLACE, levels, 2, MPI_INTEGER, MPI_MAX, icomm, ierrmpi)
     if(levels(1) /= -levels(2)) call mpistop( &
       "ring_average: ring sums need every block on a pole at one AMR level")
-    ra_pole_level = levels(1)
+    ring_average_pole_level = levels(1)
+
+  end function ring_average_pole_level
+
+  !> Start ring sums of nq quantities: find the AMR level of the blocks on the poles
+  !> and zero ra_sum.
+  subroutine ring_average_sums_begin(nq)
+    use mod_global_parameters
+
+    integer, intent(in) :: nq
+    integer             :: n_along, ngl(ndim), bnx(ndim)
+
+    ra_pole_level = ring_average_pole_level()
 
     n_along = 1
     ^D&ngl(^D)=ng^D(ra_pole_level);
@@ -404,14 +469,12 @@ contains
   !> The fluid average of one block on a pole.
   subroutine ring_average_fluid_block(igrid, s)
     use mod_global_parameters
-    use mod_physics, only: phys_to_primitive, phys_to_conserved
+    use mod_physics, only: phys_to_primitive
     use mod_variables, only: iw_e, iw_mag
-    use mod_comm_lib, only: mpistop
 
     integer, intent(in) :: igrid
     type(state)         :: s
-    double precision    :: wprim(ixG^T,1:nw), wt(ixG^T,1:nw), wc(ixG^T,1:nw)
-    double precision    :: e1(ixG^T), e2(ixG^T), e3(ixG^T), slope(ixG^T), e0(ixG^T)
+    double precision    :: wprim(ixG^T,1:nw), slope(ixG^T), e0(ixG^T)
     double precision, allocatable :: sum_v(:), sum_w(:,:), sum_p(:), sum_e(:), &
       sum_e0(:), sum_slope(:)
     integer             :: chunk(ixG^T)
@@ -421,7 +484,7 @@ contains
     logical             :: averaged(nw)
     integer :: level, nrows, pole, m, nc, n_along, n_chunks, c, iw, ix^D
     integer :: ixv(ndim), lo(ndim), hi(ndim), bnx(ndim)
-    double precision :: e_trial, p_chunk
+    double precision :: p_chunk
 
     level = node(plevel_,igrid)
     nrows = ra_rows(level)
@@ -477,7 +540,7 @@ contains
     {end do\}
 
     ! The face field, and from it the field at the cell centres, under CT
-    if(stagger_grid) call ring_average_field_block(igrid, s)
+    if(stagger_grid) call ring_average_field_block(igrid, s, 1)
 
     {do ix^DB=ixMlo^DB,ixMhi^DB\}
       c = chunk(ix^D)
@@ -488,31 +551,7 @@ contains
     {end do\}
     if(iw_e <= 0) return
 
-    ! The energy of each cell as a function of its pressure, e = e0 + slope p, from the
-    ! physics module's own conversion of the averaged state. The conversion to primitive
-    ! is given an energy large enough that its pressure is positive; that pressure is
-    ! then replaced.
-    wt(ixG^T,1:nw) = s%w(ixG^T,1:nw)
-    e_trial = 4.d0*maxval(abs(s%w(ixM^T,iw_e))) + 1.d0
-    where(touched(ixG^T)) wt(ixG^T,iw_e) = e_trial
-    call phys_to_primitive(ixG^LL, ixM^LL, wt, s%x)
-    wt(ixG^T,iw_e) = 1.d0
-    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
-    e1(ixG^T) = wc(ixG^T,iw_e)
-    wt(ixG^T,iw_e) = 2.d0
-    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
-    e2(ixG^T) = wc(ixG^T,iw_e)
-    wt(ixG^T,iw_e) = 3.d0
-    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
-    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
-    e3(ixG^T) = wc(ixG^T,iw_e)
-    slope(ixG^T) = e2(ixG^T) - e1(ixG^T)
-    e0(ixG^T) = e1(ixG^T) - slope(ixG^T)
-    if(any(touched(ixM^T) .and. abs(e3(ixM^T) - e2(ixM^T) - slope(ixM^T)) &
-      > 1.d-10*abs(slope(ixM^T)))) call mpistop( &
-      "ring_average: the energy is not linear in the pressure (equation of state)")
+    call ra_energy_in_pressure(s, touched, e0, slope)
 
     sum_e0 = 0.d0
     sum_slope = 0.d0
@@ -539,6 +578,335 @@ contains
     {end do\}
 
   end subroutine ring_average_fluid_block
+
+  !> The energy of each cell of a block as a function of its pressure, e = e0 + slope p,
+  !> from the physics module's own conversion of the present state, in the touched cells.
+  !> The conversion to primitive is given an energy large enough that its pressure is
+  !> positive; that pressure is then replaced.
+  subroutine ra_energy_in_pressure(s, touched, e0, slope)
+    use mod_global_parameters
+    use mod_physics, only: phys_to_primitive, phys_to_conserved
+    use mod_variables, only: iw_e
+    use mod_comm_lib, only: mpistop
+
+    type(state)                   :: s
+    logical, intent(in)           :: touched(ixG^T)
+    double precision, intent(out) :: e0(ixG^T), slope(ixG^T)
+    double precision :: wt(ixG^T,1:nw), wc(ixG^T,1:nw), e1(ixG^T), e2(ixG^T), e3(ixG^T)
+    double precision :: e_trial
+
+    wt(ixG^T,1:nw) = s%w(ixG^T,1:nw)
+    e_trial = 4.d0*maxval(abs(s%w(ixM^T,iw_e))) + 1.d0
+    where(touched(ixG^T)) wt(ixG^T,iw_e) = e_trial
+    call phys_to_primitive(ixG^LL, ixM^LL, wt, s%x)
+    wt(ixG^T,iw_e) = 1.d0
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e1(ixG^T) = wc(ixG^T,iw_e)
+    wt(ixG^T,iw_e) = 2.d0
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e2(ixG^T) = wc(ixG^T,iw_e)
+    wt(ixG^T,iw_e) = 3.d0
+    wc(ixG^T,1:nw) = wt(ixG^T,1:nw)
+    call phys_to_conserved(ixG^LL, ixM^LL, wc, s%x)
+    e3(ixG^T) = wc(ixG^T,iw_e)
+    slope(ixG^T) = e2(ixG^T) - e1(ixG^T)
+    e0(ixG^T) = e1(ixG^T) - slope(ixG^T)
+    if(any(touched(ixM^T) .and. abs(e3(ixM^T) - e2(ixM^T) - slope(ixM^T)) &
+      > 1.d-10*abs(slope(ixM^T)))) call mpistop( &
+      "ring_average: the energy is not linear in the pressure (equation of state)")
+
+  end subroutine ra_energy_in_pressure
+
+  !> The slope of the linear profile of a chunk, over the chunk's width, from the
+  !> differences a = (next mean - own mean) and b = (own mean - previous mean), by
+  !> ring_average_limiter. Each form is odd in (a, b) and at most 2 min(|a|, |b|), so no
+  !> cell of the chunk leaves the range of the neighbouring chunk means.
+  double precision function ring_average_slope(a, b)
+    double precision, intent(in) :: a, b
+
+    ring_average_slope = 0.d0
+    if(a*b <= 0.d0) return
+    select case(ra_limiter)
+    case(1)
+      ring_average_slope = 2.d0*a*b/(a + b)
+    case(2)
+      ring_average_slope = sign(min(abs(a), abs(b)), a)
+    case(3)
+      ring_average_slope = sign(min(0.5d0*abs(a + b), 2.d0*abs(a), 2.d0*abs(b)), a)
+    end select
+
+  end function ring_average_slope
+
+  !> The linear profile within the chunks (Zhang et al. 2019, section 2.1, with a linear
+  !> profile in place of their parabola), with ring_average_rec or ring_average_ct_rec
+  !> 'linear'. Called after ring_average_fluid and a fill of the ghost cells, so that the
+  !> cells and faces along phi just beyond each block hold the means of the neighbouring
+  !> blocks' chunks.
+  subroutine ring_average_reconstruct(psb)
+    use mod_global_parameters
+
+    type(state), target :: psb(max_blocks)
+    integer             :: iigrid, igrid, n_flat, level
+
+    if(.not.ring_average_linear) return
+    ! The neighbours along phi of a block on a pole are on the pole too.
+    level = ring_average_pole_level()
+
+    n_flat = 0
+    do iigrid = 1, igridstail_active; igrid = igrids_active(iigrid);
+      if(ra_rows(node(plevel_,igrid)) == 0) cycle
+      if(.not.(ring_average_block_on_pole(igrid, 1) .or. &
+               ring_average_block_on_pole(igrid, 2))) cycle
+      block => psb(igrid)
+      call ring_average_reconstruct_block(igrid, psb(igrid), n_flat)
+    end do
+
+    call MPI_ALLREDUCE(MPI_IN_PLACE, n_flat, 1, MPI_INTEGER, MPI_SUM, icomm, ierrmpi)
+    if(n_flat > 0) then
+      ra_flat_fallbacks = ra_flat_fallbacks + n_flat
+      if(mype == 0) write(unitterm,'(a,i0,a,i0,a,i0)') ' ring_average: ', n_flat, &
+        ' chunks left flat (pressure <= 0) at it = ', it, '; since start ', ra_flat_fallbacks
+    end if
+
+  end subroutine ring_average_reconstruct
+
+  !> The linear profile within the chunks of one block on a pole. Under CT with
+  !> ring_average_ct_rec = 'linear' the face fluxes first (ring_average_field_block, pass 2).
+  !> With ring_average_rec = 'linear' every variable the average makes flat except the
+  !> energy then takes, in cell k of a chunk of N_c cells,
+  !>   q_k = qbar + dq ((2k - 1)/(2 N_c) - 1/2),
+  !> with qbar the chunk's mean and dq its slope over the chunk (ring_average_slope from
+  !> the chunk means on either side), which keeps the chunk's sum, its cells being of one
+  !> volume. The pressure takes the same profile from the chunk means of p, shifted so
+  !> that the chunk keeps its sum of V e ('total') or its mean p ('pressure'), each cell
+  !> keeping its own kinetic and magnetic energy. A chunk in which a cell's pressure would
+  !> come out zero or negative is left flat (counted in n_flat).
+  subroutine ring_average_reconstruct_block(igrid, s, n_flat)
+    use mod_global_parameters
+    use mod_physics, only: phys_to_primitive
+    use mod_variables, only: iw_e, iw_mag
+
+    integer, intent(in)    :: igrid
+    type(state)            :: s
+    integer, intent(inout) :: n_flat
+    double precision :: wold(ixG^T,1:nw), wprim(ixG^T,1:nw), pold(ixG^T)
+    double precision :: xk(ixG^T), e0(ixG^T), slope(ixG^T)
+    double precision, allocatable :: sum_v(:), mean_w(:,:), dw(:,:), sum_e(:), &
+      mean_p(:), dp(:), sum_e0(:), sum_s(:), sum_sx(:), p_c(:)
+    integer, allocatable :: cell_lo(:,:), cell_hi(:,:)
+    logical, allocatable :: flat(:)
+    integer :: chunk(ixG^T)
+    logical :: touched(ixG^T), averaged(nw), rec_fluid, rec_field
+    integer :: level, nrows, pole, m, nc, k, n_chunks, n_along, c, iw, ix^D
+    integer :: ixv(ndim), jx^D, lo(ndim), hi(ndim), bnx(ndim), ixO^L
+    double precision :: pk
+
+    level = node(plevel_,igrid)
+    nrows = ra_rows(level)
+    ^D&lo(^D)=ixMlo^D;
+    ^D&hi(^D)=ixMhi^D;
+    ^D&bnx(^D)=block_nx^D;
+    n_along = 1
+    if(ra_dim_along > 0) n_along = bnx(ra_dim_along)
+    rec_fluid = trim(ring_average_rec) == 'linear'
+    rec_field = stagger_grid .and. trim(ring_average_ct_rec) == 'linear'
+
+    call ring_average_chunk_map(igrid, chunk, n_chunks)
+
+    ! As in the average: the chunks, and when the faces change the row beyond them
+    touched = chunk > 0
+    if(rec_field) then
+      do pole = 1, 2
+        if(.not.ring_average_block_on_pole(igrid, pole)) cycle
+        {do ix^DB=ixMlo^DB,ixMhi^DB\}
+          ^D&ixv(^D)=ix^D;
+          if(ixv(ra_dim_row) == ring_average_row_index(pole, nrows+1)) touched(ix^D) = .true.
+        {end do\}
+      end do
+    end if
+
+    averaged(1:nw) = .false.
+    averaged(1:nwflux) = .true.
+    if(iw_e > 0) averaged(iw_e) = .false.
+    if(stagger_grid) averaged(iw_mag(:)) = .false.
+
+    allocate(sum_v(n_chunks), mean_w(n_chunks,nw), dw(n_chunks,nw), sum_e(n_chunks), &
+      mean_p(n_chunks), dp(n_chunks), sum_e0(n_chunks), sum_s(n_chunks), &
+      sum_sx(n_chunks), p_c(n_chunks), cell_lo(n_chunks,ndim), cell_hi(n_chunks,ndim), &
+      flat(n_chunks))
+    sum_v = 0.d0
+    mean_w = 0.d0
+    dw = 0.d0
+    sum_e = 0.d0
+    mean_p = 0.d0
+    dp = 0.d0
+    flat = .false.
+
+    ! The averaged state, and its pressure in the block and in the cells along phi just
+    ! beyond it, which belong to the neighbouring blocks' chunks
+    wold(ixG^T,1:nw) = s%w(ixG^T,1:nw)
+    pold = 0.d0
+    if(iw_e > 0) then
+      ^D&ixOmin^D=ixMlo^D-kr(ra_dim_phi,^D);
+      ^D&ixOmax^D=ixMhi^D+kr(ra_dim_phi,^D);
+      wprim(ixG^T,1:nw) = s%w(ixG^T,1:nw)
+      call phys_to_primitive(ixG^LL, ixO^L, wprim, s%x)
+      pold(ixO^S) = wprim(ixO^S,iw_e)
+    end if
+
+    ! Chunk sums, the offset of each cell within its chunk, and the cells along phi just
+    ! before and after each chunk
+    xk = 0.d0
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) cycle
+      ^D&ixv(^D)=ix^D;
+      ! The row from the chunk's number (ring_average_chunk_map)
+      m = mod((c-1)/(bnx(ra_dim_phi)*n_along), nrows) + 1
+      nc = ra_csize(m, level)
+      k = mod(ixv(ra_dim_phi) - lo(ra_dim_phi), nc) + 1
+      xk(ix^D) = dble(2*k-1)/dble(2*nc) - 0.5d0
+      if(k == 1) then
+        cell_lo(c,:) = ixv
+        cell_lo(c,ra_dim_phi) = ixv(ra_dim_phi) - 1
+      end if
+      if(k == nc) then
+        cell_hi(c,:) = ixv
+        cell_hi(c,ra_dim_phi) = ixv(ra_dim_phi) + 1
+      end if
+      sum_v(c) = sum_v(c) + s%dvolume(ix^D)
+      do iw = 1, nwflux
+        if(averaged(iw)) mean_w(c,iw) = mean_w(c,iw) + s%dvolume(ix^D)*wold(ix^D,iw)
+      end do
+      if(iw_e > 0) then
+        sum_e(c) = sum_e(c) + s%dvolume(ix^D)*wold(ix^D,iw_e)
+        mean_p(c) = mean_p(c) + s%dvolume(ix^D)*pold(ix^D)
+      end if
+    {end do\}
+    do c = 1, n_chunks
+      if(sum_v(c) <= 0.d0) cycle
+      mean_w(c,:) = mean_w(c,:)/sum_v(c)
+      mean_p(c) = mean_p(c)/sum_v(c)
+    end do
+
+    ! The slopes, from the chunk means on either side: those of this block's chunks, or
+    ! the cells beyond the block, flat after the average
+    if(rec_fluid) then
+      do c = 1, n_chunks
+        if(sum_v(c) <= 0.d0) cycle
+        do iw = 1, nwflux
+          if(averaged(iw)) dw(c,iw) = ring_average_slope( &
+            neighbour_mean(cell_hi(c,:), iw) - mean_w(c,iw), &
+            mean_w(c,iw) - neighbour_mean(cell_lo(c,:), iw))
+        end do
+        if(iw_e > 0) dp(c) = ring_average_slope( &
+          neighbour_mean(cell_hi(c,:), 0) - mean_p(c), &
+          mean_p(c) - neighbour_mean(cell_lo(c,:), 0))
+      end do
+    end if
+
+    ! The face fluxes, and from them the field at the cell centres
+    if(rec_field) call ring_average_field_block(igrid, s, 2)
+
+    if(rec_fluid) then
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        c = chunk(ix^D)
+        if(c == 0) cycle
+        do iw = 1, nwflux
+          if(averaged(iw)) s%w(ix^D,iw) = mean_w(c,iw) + dw(c,iw)*xk(ix^D)
+        end do
+      {end do\}
+    end if
+    if(iw_e <= 0) return
+
+    call ra_energy_in_pressure(s, touched, e0, slope)
+    call pressure_of_chunks()
+
+    ! Chunks with a pressure at or below zero in a cell go back to their means.
+    if(rec_fluid) then
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        c = chunk(ix^D)
+        if(c == 0) cycle
+        pk = p_c(c) + dp(c)*xk(ix^D)
+        if(pk <= 0.d0) flat(c) = .true.
+      {end do\}
+      if(any(flat)) then
+        n_flat = n_flat + count(flat)
+        {do ix^DB=ixMlo^DB,ixMhi^DB\}
+          c = chunk(ix^D)
+          if(c == 0) cycle
+          if(.not.flat(c)) cycle
+          do iw = 1, nwflux
+            if(averaged(iw)) s%w(ix^D,iw) = wold(ix^D,iw)
+          end do
+        {end do\}
+        where(flat) dp = 0.d0
+        call ra_energy_in_pressure(s, touched, e0, slope)
+        call pressure_of_chunks()
+      end if
+    end if
+
+    {do ix^DB=ixMlo^DB,ixMhi^DB\}
+      c = chunk(ix^D)
+      if(c == 0) then
+        ! The row beyond the averaged rows keeps its pressure under its new field.
+        if(touched(ix^D)) s%w(ix^D,iw_e) = e0(ix^D) + slope(ix^D)*pold(ix^D)
+        cycle
+      end if
+      s%w(ix^D,iw_e) = e0(ix^D) + slope(ix^D)*(p_c(c) + dp(c)*xk(ix^D))
+    {end do\}
+
+  contains
+
+    !> The mean of the chunk that holds cell jv, or, beyond the block, the cell itself:
+    !> variable iw, or the pressure for iw = 0
+    double precision function neighbour_mean(jv, iw)
+      integer, intent(in) :: jv(ndim), iw
+      integer :: cj
+
+      ^D&jx^D=jv(^D);
+      cj = chunk(jx^D)
+      if(cj > 0) then
+        if(iw == 0) then
+          neighbour_mean = mean_p(cj)
+        else
+          neighbour_mean = mean_w(cj,iw)
+        end if
+      else
+        if(iw == 0) then
+          neighbour_mean = pold(jx^D)
+        else
+          neighbour_mean = wold(jx^D,iw)
+        end if
+      end if
+    end function neighbour_mean
+
+    !> p_c, the pressure of each chunk at its centre: with 'total' such that the chunk
+    !> keeps its sum of V e, with 'pressure' its mean p
+    subroutine pressure_of_chunks()
+      sum_e0 = 0.d0
+      sum_s = 0.d0
+      sum_sx = 0.d0
+      {do ix^DB=ixMlo^DB,ixMhi^DB\}
+        c = chunk(ix^D)
+        if(c == 0) cycle
+        sum_e0(c) = sum_e0(c) + s%dvolume(ix^D)*e0(ix^D)
+        sum_s(c) = sum_s(c) + s%dvolume(ix^D)*slope(ix^D)
+        sum_sx(c) = sum_sx(c) + s%dvolume(ix^D)*slope(ix^D)*xk(ix^D)
+      {end do\}
+      do c = 1, n_chunks
+        if(sum_v(c) <= 0.d0) cycle
+        if(trim(ring_average_energy) == 'total') then
+          p_c(c) = (sum_e(c) - sum_e0(c) - dp(c)*sum_sx(c))/sum_s(c)
+        else
+          p_c(c) = mean_p(c)
+        end if
+      end do
+    end subroutine pressure_of_chunks
+
+  end subroutine ring_average_reconstruct_block
 
   !> The Fourier sums of the face fluxes of every averaged ring, for the m = 0, 1 parts
   !> (Zhang et al. eqs. 15-17): sum of Phi, of Phi cos(phi) and of Phi sin(phi), for the
@@ -610,11 +978,17 @@ contains
   !> removes the ring's mean B_phi, a loop of field around the axis. Both phi faces of a
   !> cell of row 1 change by the same flux and its face on the axis has no area, so div B
   !> is kept.
-  subroutine ring_average_field_block(igrid, s)
+  !>
+  !> pass 1 is the average above. pass 2, after a fill of the ghost faces, gives the part of
+  !> each flux beyond the m = 0, 1 part a linear profile within each chunk, from the chunk
+  !> means of the faces here and, at the block's edges in phi, of the neighbouring blocks'
+  !> chunks in the ghost faces; it keeps each chunk's sum, so the running sums still vanish
+  !> at the chunk edges. It uses the ring sums of pass 1 and applies no damping.
+  subroutine ring_average_field_block(igrid, s, pass)
     use mod_global_parameters
     use mod_physics, only: phys_face_to_center
 
-    integer, intent(in) :: igrid
+    integer, intent(in) :: igrid, pass
     type(state)         :: s
     {^IFTHREED
     double precision :: dflux_r(ixGlo1:ixGhi1,ixGlo2:ixGhi2,ixGlo3:ixGhi3)
@@ -637,7 +1011,7 @@ contains
     do pole = 1, 2
       if(.not.ring_average_block_on_pole(igrid, pole)) cycle
 
-      if(ra_damping) then
+      if(pass == 1 .and. ra_damping) then
         j = ring_average_row_index(pole, 1)
         do i = ixMlo1, ixMhi1
           g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
@@ -658,9 +1032,14 @@ contains
 
         do i = ilo, ihi
           g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
-          flux(ixMlo3:ixMhi3) = s%ws(i,j,ixMlo3:ixMhi3,1)*s%surfaceC(i,j,ixMlo3:ixMhi3,1)
+          if(pass == 1) then
+            flux(ixMlo3:ixMhi3) = s%ws(i,j,ixMlo3:ixMhi3,1)*s%surfaceC(i,j,ixMlo3:ixMhi3,1)
+          else
+            flux(ixMlo3-1:ixMhi3+1) = s%ws(i,j,ixMlo3-1:ixMhi3+1,1) &
+              *s%surfaceC(i,j,ixMlo3-1:ixMhi3+1,1)
+          end if
           call fourier_mode(ra_sum_or_zero(g, m, pole, 1))
-          call chunk_mean()
+          call chunk_profile()
           dflux_r(i,j,ixMlo3:ixMhi3) = flux(ixMlo3:ixMhi3) &
             - s%ws(i,j,ixMlo3:ixMhi3,1)*s%surfaceC(i,j,ixMlo3:ixMhi3,1)
           s%ws(i,j,ixMlo3:ixMhi3,1) = flux(ixMlo3:ixMhi3)/s%surfaceC(i,j,ixMlo3:ixMhi3,1)
@@ -668,9 +1047,14 @@ contains
 
         do i = ixMlo1, ixMhi1
           g = (node(pig1_,igrid)-1)*block_nx1 + i - ixMlo1 + 1
-          flux(ixMlo3:ixMhi3) = s%ws(i,jf,ixMlo3:ixMhi3,2)*s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
+          if(pass == 1) then
+            flux(ixMlo3:ixMhi3) = s%ws(i,jf,ixMlo3:ixMhi3,2)*s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
+          else
+            flux(ixMlo3-1:ixMhi3+1) = s%ws(i,jf,ixMlo3-1:ixMhi3+1,2) &
+              *s%surfaceC(i,jf,ixMlo3-1:ixMhi3+1,2)
+          end if
           call fourier_mode(ra_sum_or_zero(g, m, pole, 4))
-          call chunk_mean()
+          call chunk_profile()
           dflux_t(i,jf,ixMlo3:ixMhi3) = flux(ixMlo3:ixMhi3) &
             - s%ws(i,jf,ixMlo3:ixMhi3,2)*s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
           s%ws(i,jf,ixMlo3:ixMhi3,2) = flux(ixMlo3:ixMhi3)/s%surfaceC(i,jf,ixMlo3:ixMhi3,2)
@@ -721,23 +1105,43 @@ contains
 
     !> mode = A0 + A1 cos(phi) + B1 sin(phi) from the ring sums; A1 and B1 with 2/N, as
     !> a discrete Fourier transform has them (the paper's eq. 16 prints 1/N for A_m,
-    !> which leaves half of the cos(phi) part in the residual)
+    !> which leaves half of the cos(phi) part in the residual). Also at the cell beyond
+    !> each edge of the block in phi, for pass 2.
     subroutine fourier_mode(sums)
       double precision, intent(in) :: sums(3)
       coef(1) = sums(1)/n_ring
       coef(2:3) = 2.d0*sums(2:3)/n_ring
-      do k = ixMlo3, ixMhi3
+      do k = ixMlo3-1, ixMhi3+1
         mode(k) = coef(1) + coef(2)*cos(s%x(ixMlo1,j,k,3)) + coef(3)*sin(s%x(ixMlo1,j,k,3))
       end do
     end subroutine fourier_mode
 
-    !> flux = mode + the chunk mean of (flux - mode)
-    subroutine chunk_mean()
+    !> pass 1: flux = mode + the chunk mean of (flux - mode). pass 2: flux = mode + a
+    !> linear profile of (flux - mode) within each chunk, with the chunk's own mean, its
+    !> slope limited by ring_average_slope over the means of the chunks on either side.
+    subroutine chunk_profile()
+      double precision :: cmean(ixGlo3:ixGhi3), d
+      if(pass == 1) then
+        do k0 = ixMlo3, ixMhi3, nc
+          mean = sum(flux(k0:k0+nc-1) - mode(k0:k0+nc-1))/dble(nc)
+          flux(k0:k0+nc-1) = mode(k0:k0+nc-1) + mean
+        end do
+        return
+      end if
+      ! The ghost faces hold the neighbouring blocks' chunks, flat after pass 1.
+      cmean(ixMlo3-1) = flux(ixMlo3-1) - mode(ixMlo3-1)
+      cmean(ixMhi3+1) = flux(ixMhi3+1) - mode(ixMhi3+1)
       do k0 = ixMlo3, ixMhi3, nc
-        mean = sum(flux(k0:k0+nc-1) - mode(k0:k0+nc-1))/dble(nc)
-        flux(k0:k0+nc-1) = mode(k0:k0+nc-1) + mean
+        cmean(k0:k0+nc-1) = sum(flux(k0:k0+nc-1) - mode(k0:k0+nc-1))/dble(nc)
       end do
-    end subroutine chunk_mean
+      do k0 = ixMlo3, ixMhi3, nc
+        mean = cmean(k0)
+        d = ring_average_slope(cmean(k0+nc) - mean, mean - cmean(k0-1))
+        do k = k0, k0+nc-1
+          flux(k) = mode(k) + mean + d*(dble(2*(k-k0)+1)/dble(2*nc) - 0.5d0)
+        end do
+      end do
+    end subroutine chunk_profile
     }
   end subroutine ring_average_field_block
 

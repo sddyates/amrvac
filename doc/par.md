@@ -953,6 +953,9 @@ steps that write a row, so the other steps cost the same as with `dt_diagnose=F`
       ring_average_sts_limit= 'mean' | 'cell'
       ring_average_afix= DOUBLE
       ring_average_courant= T | F
+      ring_average_rec= 'flat' | 'linear'
+      ring_average_ct_rec= 'flat' | 'linear'
+      ring_average_limiter= 'vanleer' | 'minmod' | 'mc'
     /
 
 Beside a polar axis the cells are narrow in phi, and they set the Courant step and the
@@ -1005,8 +1008,26 @@ at the start.
   **ring_average_sts_limit** takes the state for that limit from the chunk mean
   (**'mean'**, default) or from each cell (**'cell'**).
 
-Every chunk holds one value, with no reconstruction inside it, so structure in phi finer than
-the chunk is lost in the averaged rows.
+* **ring_average_rec='linear'** (default `'flat'`) gives each chunk, after the average, a
+  linear profile in place of its mean (section 2.1 of the paper, with a line in place of
+  their parabola): in cell `k` of `N_c`, `q_k = qbar + dq ((2k-1)/(2 N_c) - 1/2)`, with
+  `dq` the slope over the chunk from the means of the chunks on either side. It acts on the
+  conserved variables that the average makes flat, and on the pressure, which is shifted so
+  that the chunk keeps what `ring_average_energy` says; a chunk in which a cell's pressure
+  would come out zero or negative is left flat, and the count is printed. Each chunk keeps
+  its sums, and no cell leaves the range of the neighbouring chunk means. The neighbouring
+  means come from the ghost cells, so every stage fills them once more between the average
+  and the profile; the grid in phi must be uniform and periodic, and the blocks on each pole
+  at one AMR level. Super-time-stepping still averages the internal energy flat after each
+  cycle.
+* **ring_average_ct_rec='linear'** (default `'flat'`) gives the same profile to the r and
+  theta face fluxes under CT, to the part beyond their `m = 0, 1` part; div B is kept.
+* **ring_average_limiter** sets the slope of the profile from the differences `a` and `b`
+  to the next and previous chunk means: **'vanleer'** (default) `2ab/(a+b)`, **'minmod'**,
+  or **'mc'** `minmod((a+b)/2, 2 minmod(a,b))`; 0 where `ab <= 0`. It serves both profiles.
+
+With the default `'flat'` every chunk holds one value, so structure in phi finer than the
+chunk is lost in the averaged rows.
 
 # Physics-dependent Namelists {#par_pdpnamelists}
 
