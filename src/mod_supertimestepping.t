@@ -37,6 +37,7 @@ module mod_supertimestepping
   public :: set_dt_sts_ncycles
   public :: sts_diag_values
   public :: sts_after_cycle
+  public :: sts_before_cycles
   !> Counts STS applications (one per term per call of sts_add_source), so a term can
   !> tell the first stage of an application from the later ones
   integer, public :: sts_app_id = 0
@@ -177,6 +178,9 @@ module mod_supertimestepping
   procedure (subr4), pointer :: sts_get_ncycles
   !> Called after every cycle of every term, if associated (the ring average sets it)
   procedure (subr_cycle), pointer :: sts_after_cycle => null()
+  !> Called once per term before its first cycle, after the conversion to internal energy,
+  !> if associated (the ring average sets it); the term's ghost cells are then filled again
+  procedure (subr_cycle), pointer :: sts_before_cycles => null()
 
 contains
 
@@ -185,6 +189,11 @@ contains
   logical function sts_has_after_cycle()
     sts_has_after_cycle = associated(sts_after_cycle)
   end function sts_has_after_cycle
+
+  !> Whether sts_before_cycles is set, as sts_has_after_cycle
+  logical function sts_has_before_cycles()
+    sts_has_before_cycles = associated(sts_before_cycles)
+  end function sts_has_before_cycles
 
   !> Initialize sts module
   subroutine sts_init()
@@ -615,6 +624,11 @@ contains
         temp%types_initialized = .true.
       end if
 
+      if(sts_has_before_cycles()) then
+        call sts_before_cycles(ps,temp%startVar,temp%endVar)
+        call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc)
+      end if
+
       sumbj=0.d0
       do j=1,temp%s
         if(j .eq. temp%s .and. (sumbj + bj(j)) * temp%dt_expl > my_dt) then
@@ -852,6 +866,18 @@ contains
           type_recv_p=>temp%type_recv_p_sts_1
         end if
         temp%types_initialized = .true.
+      end if
+
+      if(sts_has_before_cycles()) then
+        call sts_before_cycles(ps,temp%startVar,temp%endVar)
+        call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc)
+        ! the later cycles combine ps1 and ps2 with ps, so they start from the changed state
+        !$OMP PARALLEL DO PRIVATE(igrid)
+        do iigrid=1,igridstail; igrid=igrids(iigrid);
+          ps1(igrid)%w(ixG^T,temp%startVar:temp%endVar)=ps(igrid)%w(ixG^T,temp%startVar:temp%endVar)
+          ps2(igrid)%w(ixG^T,temp%startVar:temp%endVar)=ps(igrid)%w(ixG^T,temp%startVar:temp%endVar)
+        end do
+        !$OMP END PARALLEL DO
       end if
       dtj = cmut*my_dt
       if (lb_diagnose) lb_t0_tc = MPI_WTIME()

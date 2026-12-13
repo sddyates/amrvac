@@ -778,7 +778,8 @@ contains
     use mod_fix_conserve
     use mod_physics
     use mod_eos, only: prepare_eos_w_fields
-    use mod_ring_average, only: ring_average, ring_average_fluid
+    use mod_ring_average, only: ring_average, ring_average_fluid, ring_average_linear, &
+                                ring_average_reconstruct
 
     integer, intent(in) :: idim^LIM
     type(state), target :: psa(max_blocks) !< Compute fluxes based on this state
@@ -836,6 +837,11 @@ contains
 
     ! Ring average beside a polar axis: block-local, so before the ghost cells are filled
     if(ring_average) call ring_average_fluid(psb, stage=.true.)
+    ! The linear profile within the chunks needs the neighbouring blocks' chunk means.
+    if(ring_average .and. ring_average_linear) then
+      call getbc(qt+qdt,qdt,psb,iwstart,nwgc)
+      call ring_average_reconstruct(psb)
+    end if
 
     ! For all grids: fill ghost cells
     call getbc(qt+qdt,qdt,psb,iwstart,nwgc)
