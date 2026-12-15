@@ -11,6 +11,9 @@
 !             4: (-1)**i, alternating in r
 ! test_case='ring': 2D (r,theta), circular field lines about (ring_xc, ring_zc) in the
 !   meridional plane and a hot arc on them (Parrish and Stone 2005, Sharma and Hammett 2007).
+!   ring_sigma > 0 replaces the sharp edges by Gaussians, of width ring_sigma across the field
+!   and ring_dpsi_deg along it; ring_full makes the ring uniform along the field, an exact
+!   steady state.
 ! test_case='front': 3D, a hot box with a 1/front_ratio contrast over about two cells,
 !   oblique field.
 ! test_case='checkerboard': a T checkerboard on a linear background along direction 1, in 2D
@@ -18,6 +21,8 @@
 !   (cells alternate in r and phi).
 !   pert_type 1: (-1)**(i+k) h(i), h = 1 in the middle half of the domain and 0 at its ends
 !             2: (-1)**k, alternating across direction 1 only, no envelope
+!   grad_cell2 adds a background gradient along direction 2 (2D; needs typeboundary 'special'
+!   there too), and h then also falls to 0 at the ends of direction 2
 ! Ghost cells hold the analytic state (typeboundary 'special'), so faces on the domain edge
 ! see the same pattern as the interior.
 module mod_usr
@@ -33,7 +38,7 @@ module mod_usr
   integer :: pert_type=0
   double precision :: pert_amp=0.d0
   ! checkerboard: change of the background T per cell along direction 1, and T at mid-domain
-  double precision :: grad_cell=0.d0, T_mid=1.d0
+  double precision :: grad_cell=0.d0, grad_cell2=0.d0, T_mid=1.d0
   ! h(r) is sin**4 on (pert_r1, pert_r2) and zero outside, C3 so the analytic
   ! operator of the pattern is smooth
   double precision :: pert_r1=1.4d0, pert_r2=2.6d0
@@ -41,7 +46,8 @@ module mod_usr
   double precision :: b_chi_deg=0.d0, b_phi=0.d0, B_amp=1.d0
   double precision :: ring_xc=2.d0, ring_zc=0.d0, ring_rin=0.5d0, ring_rout=0.7d0
   double precision :: ring_psi0_deg=45.d0, ring_dpsi_deg=15.d0
-  double precision :: ring_T_low=10.d0, ring_T_high=12.d0
+  double precision :: ring_T_low=10.d0, ring_T_high=12.d0, ring_sigma=0.d0
+  logical :: ring_full=.false.
   double precision :: front_ratio=100.d0, front_T_high=1.d0
   double precision :: front_rc=2.d0, front_dr=0.2d0, front_dth_deg=8.d0, front_dph_deg=8.d0
   ! tanh half-width of the front in cells
@@ -55,8 +61,8 @@ contains
 
     namelist /usr_list/ test_case, bg_type, T_inner, T_outer, T_peak, pert_type, pert_amp, &
          pert_r1, pert_r2, b_chi_deg, b_phi, B_amp, ring_xc, ring_zc, ring_rin, ring_rout, &
-         ring_psi0_deg, ring_dpsi_deg, ring_T_low, ring_T_high, front_ratio, front_T_high, &
-         geometry, grad_cell, T_mid, front_rc, front_dr, front_dth_deg, front_dph_deg, front_width_cells
+         ring_psi0_deg, ring_dpsi_deg, ring_T_low, ring_T_high, ring_sigma, ring_full, front_ratio, front_T_high, &
+         geometry, grad_cell, grad_cell2, T_mid, front_rc, front_dr, front_dth_deg, front_dph_deg, front_width_cells
 
     do n = 1, size(files)
       open(unitpar, file=trim(files(n)), status="old")
@@ -123,7 +129,7 @@ contains
     double precision, intent(out) :: Te(ixI^S)
 
     double precision :: hr(ixI^S), sgn(ixI^S), xm(ixI^S), zm(ixI^S), dist(ixI^S), psi(ixI^S)
-    double precision :: s(ixI^S), width^D, rmin, rmax
+    double precision :: s(ixI^S), s2(ixI^S), width^D, rmin, rmax
     integer :: icell(ixI^S), jcell(ixI^S)
 
     rmin=xprobmin1
@@ -175,6 +181,10 @@ contains
       ! s: position along direction 1, 0 to 1 over the domain
       s(ixO^S)=(dble(icell(ixO^S))+0.5d0)/dble(domain_nx1)
       Te(ixO^S)=T_mid+grad_cell*dble(domain_nx1)*(s(ixO^S)-0.5d0)
+     {^IFTWOD
+      s2(ixO^S)=(dble(jcell(ixO^S))+0.5d0)/dble(domain_nx2)
+      Te(ixO^S)=Te(ixO^S)+grad_cell2*dble(domain_nx2)*(s2(ixO^S)-0.5d0)
+     }
       select case(pert_type)
       case(0)
         sgn(ixO^S)=0.d0
@@ -182,6 +192,12 @@ contains
         ! distance from the nearer end: h rises from 0 at 1/8 to 1 at 1/4 as sin**2
         hr(ixO^S)=min(max((0.5d0-dabs(s(ixO^S)-0.5d0)-0.125d0)/0.125d0,0.d0),1.d0)
         hr(ixO^S)=dsin(0.5d0*dpi*hr(ixO^S))**2
+       {^IFTWOD
+        if(grad_cell2/=0.d0) then
+          s2(ixO^S)=min(max((0.5d0-dabs(s2(ixO^S)-0.5d0)-0.125d0)/0.125d0,0.d0),1.d0)
+          hr(ixO^S)=hr(ixO^S)*dsin(0.5d0*dpi*s2(ixO^S))**2
+        end if
+       }
         sgn(ixO^S)=dble(1-2*modulo(icell(ixO^S)+jcell(ixO^S),2))*hr(ixO^S)
       case(2)
         sgn(ixO^S)=dble(1-2*modulo(jcell(ixO^S),2))
@@ -200,6 +216,12 @@ contains
             dabs(psi(ixO^S)-ring_psi0_deg*dpi/180.d0)<ring_dpsi_deg*dpi/180.d0)
         Te(ixO^S)=ring_T_high
       end where
+      if(ring_sigma>0.d0) then
+        s(ixO^S)=dexp(-0.5d0*((dist(ixO^S)-0.5d0*(ring_rin+ring_rout))/ring_sigma)**2)
+        if(.not.ring_full) s(ixO^S)=s(ixO^S) &
+            *dexp(-0.5d0*((psi(ixO^S)*180.d0/dpi-ring_psi0_deg)/ring_dpsi_deg)**2)
+        Te(ixO^S)=ring_T_low+(ring_T_high-ring_T_low)*s(ixO^S)
+      end if
 
    {^IFTHREED
     case('front')
