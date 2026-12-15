@@ -198,6 +198,12 @@ python scripts/comb_snapshot_check.py --run-dir <arm folder on the Mac> --prefix
 φ alternation at the level of arm A (median and 95th percentile within 20 % of arm A after
 10 outputs). Simon agreed this criterion on 15 December 2026, before the run.
 
+**The MC pair.** The same two arms with `tc_slope_limiter = 'MC'`, the limiter with which
+Simon sees the comb most clearly, are set up for DIaL-3 as `default_mc` and `facelocal_mc`
+(`tests/tc_face_local/` of the simulation repo). The same criterion applies, `facelocal_mc`
+against `default_mc`. Simon agreed this on 15 December 2026, before those runs. Arms are
+compared only within one machine.
+
 ## Files
 
 - Fork, branch `tc-face-local-normal` (committed and pushed 15 December 2026):
