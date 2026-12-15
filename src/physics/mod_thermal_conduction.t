@@ -42,6 +42,11 @@
 !>    tc_sat_coef=1.1     ! phi in the saturated flux 5 phi rho c**3, Cowie & McKee (1977). Unset: 0.3 for
 !>                        ! FI/PI; for LTE their eq 7 with the local ne (0.97 pure H, 1.11 He/H 0.1)
 !>    tc_slope_limiter='MC' ! choose limiter for slope-limited anisotropic thermal conduction in MHD
+!>    tc_alpha=0.85       ! (default 0.85 in 3D, 0.75 in 2D) MHD: the normal gradient at a face is the
+!>                        ! corner average limited to [alpha, 1/alpha] times the face's own gradient;
+!>                        ! 1 makes it the face's own two-point gradient
+!>    tc_face_kappa=.true.  ! (default .false.) MHD, non-uniform grids only: kappa at a face from the
+!>                          ! mean T of the two cells across it, not the average over the cell corners
 !> note: twofl_list incorporates instances for charges and neutrals
 
 module mod_thermal_conduction
@@ -103,6 +108,16 @@ module mod_thermal_conduction
 
     !> Consider thermal conduction saturation effect (.true.) or not (.false.)
     logical :: tc_saturate=.false.
+
+    !> MHD: limit on the corner-averaged normal gradient, [alpha, 1/alpha] times the face's own
+    !> gradient. Negative means unset: 0.85 in 3D, 0.75 in 2D (set in sts_set_source_tc_mhd).
+    !> With alpha < 1 a T pattern alternating between transverse neighbours is hidden from the
+    !> normal flux until the face gradients differ by more than 1/alpha - 1
+    double precision :: tc_alpha=-1.d0
+
+    !> MHD, non-uniform grids: kappa at a face from the mean T of the two cells across it,
+    !> instead of the volume-weighted average over the 8 cells around each of its corners
+    logical :: tc_face_kappa=.false.
 
     !> Patch cells where e_int < 0 during STS Chebyshev substeps by
     !> neighbor-averaging the temperature. Prevents NaN from sqrt(T<0)
@@ -198,6 +213,11 @@ contains
 
     !> Read tc module parameters from par file: MHD case
     call read_mhd_params(fl)
+
+    if(fl%tc_alpha == 0.d0 .or. fl%tc_alpha > 1.d0) &
+      call mpistop("tc_alpha must lie in (0, 1], or be left unset")
+    if(fl%tc_face_kappa .and. fl%tc_perpendicular) &
+      call mpistop("tc_face_kappa is not implemented with tc_perpendicular")
 
     if(fl%tc_k_para==0.d0 .and. fl%tc_k_perp==0.d0) then
       fl%tc_k_para=tc_spitzer_k_para()
@@ -459,8 +479,11 @@ contains
     double precision, allocatable, dimension(:^D&,:) :: qvec_equi
     integer :: idims,ixA^L
 
-    ! coefficient of limiting on normal component
-    if(ndim<3) then
+    ! coefficient of limiting on normal component; the default is set here, not where the
+    ! parameters are read, because ffhd reads them through tc_get_hd_params
+    if(fl%tc_alpha > 0.d0) then
+      alpha=fl%tc_alpha
+    else if(ndim<3) then
       alpha=0.75d0
     else
       alpha=0.85d0
@@ -537,6 +560,7 @@ contains
     integer :: idims,idir,ix^D,ix^L,ixC^L,ixA^L,ixB^L
 
     ix^L=ixO^L^LADD1;
+    if(fl%tc_face_kappa) call mpistop("tc_face_kappa is implemented for non-uniform grids only")
     if(fl%tc_saturate) call tc_sat_rho(ixI^L,w,x,fl,rho,rhos)
 
     ! T gradient at cell faces
@@ -1003,6 +1027,7 @@ contains
     double precision :: minq,maxq,qd(ixI^S,2**(ndim-1)), blocal(ndir)
     integer :: idims,idir,ix^D,ix^L,ixC^L,ixA^L,ixB^L
     double precision :: chunkfac(ixI^S)
+    double precision :: Tface(ixI^S), Tcoff_face(ixI^S)
 
     ix^L=ixO^L^LADD1;
     if(fl%tc_saturate) call tc_sat_rho(ixI^L,w,x,fl,rho,rhos)
@@ -1253,6 +1278,18 @@ contains
        {end do\}
       end if
      }
+      if(fl%tc_face_kappa .and. .not.fl%tc_constant) then
+        ! kappa from the mean T of the two cells across the face. The corner average
+        ! above spans the transverse neighbours, so a T pattern alternating between
+        ! them leaves it unchanged and the face flux cannot respond to it
+        ixB^L=ixA^L+kr(idims,^D);
+        Tface(ixA^S)=0.5d0*(Te(ixA^S)+Te(ixB^S))
+        if(phys_trac) then
+          Tcoff_face(ixA^S)=0.5d0*(block%wextra(ixA^S,fl%Tcoff_)+block%wextra(ixB^S,fl%Tcoff_))
+          where(Tface(ixA^S) < Tcoff_face(ixA^S)) Tface(ixA^S)=Tcoff_face(ixA^S)
+        end if
+        kaf(ixA^S)=fl%tc_k_para*dsqrt(Tface(ixA^S)**5)
+      end if
       ! eq (19)
       ! temperature gradient at cell corner
      {^IFTHREED

@@ -1305,9 +1305,11 @@ contains
     double precision :: trac_T_floor=0.d0
     double precision :: tc_sat_coef=-1.d0
     character(len=std_len)  :: tc_slope_limiter="MC"
+    double precision :: tc_alpha=-1.d0
+    logical :: tc_face_kappa=.false.
 
     namelist /tc_list/ tc_perpendicular, tc_saturate, tc_slope_limiter, tc_k_para, tc_k_perp, &
-         tc_patch_eint, trac_T_floor, tc_frozen_ion, tc_sat_coef
+         tc_patch_eint, trac_T_floor, tc_frozen_ion, tc_sat_coef, tc_alpha, tc_face_kappa
 
     do n = 1, size(par_files)
       open(unitpar, file=trim(par_files(n)), status="old")
@@ -1322,6 +1324,8 @@ contains
     fl%frozen_ion = tc_frozen_ion
     fl%tc_k_para = tc_k_para
     fl%tc_k_perp = tc_k_perp
+    fl%tc_alpha = tc_alpha
+    fl%tc_face_kappa = tc_face_kappa
     fl%trac_T_floor = trac_T_floor / unit_temperature
     select case(tc_slope_limiter)
      case ('no','none')
