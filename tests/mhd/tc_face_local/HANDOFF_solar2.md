@@ -1,9 +1,14 @@
 # Hand-off: face-local conduction tests on maths-solar2 (14 December 2026)
 
+**Status, 15 December 2026: done.** Both options are merged into `pfss-ct` (`5ae96412`). The
+operator tests are written up in the Development repo, `methods/thermal_conduction/`, and the
+restarts in the Analysis repo, `methods/temperature_comb/`. The rest of this note is the plan as
+it stood before the runs, with paths brought up to date.
+
 Two jobs remain from the test plan for the face-local options of anisotropic thermal
 conduction (`tc_alpha`, `tc_face_kappa` in `&tc_list`, branch `tc-face-local-normal` of the
-AMRVAC fork). Steps 1-6 were done on the Mac. Their results are in the Analysis repo:
-`methods/tc_face_local/tc_face_local.md`, with figures in `outputs/tc_operator_test/`.
+AMRVAC fork). Steps 1-6 were done on the Mac. Their results are in the Development repo:
+`methods/thermal_conduction/tc_face_local.md`.
 
 - **Step 7:** the decay test. A grid-scale T pattern is evolved by conduction alone.
 - **Step 8:** two restarts of the 3-D production run from `ct_ra_tests` 0739, one with the
@@ -179,7 +184,7 @@ stop when it reads the overlay.
 
 **What to measure.** Copy the last snapshot of each arm back to the Mac (the highest
 `r.NNNN.dat` in each folder) and run `scripts/comb_snapshot_check.py` of the Analysis repo
-(branch `tc-operator-test`, not pushed) on it. The script uses `q_r = 1.0413717608356552`.
+on it. The script uses `q_r = 1.0413717608356552`.
 The null case stays `ct_ra_tests` 0000.
 
 ```bash
@@ -211,9 +216,7 @@ compared only within one machine.
   - `tests/mhd/tc_face_local/`: `mod_usr.t`, `par/op3d.par`, `par/op2d.par`,
     `par/ring2d.par`, `par/front3d.par`, `par/decay3d.par`, `run_operator_sweep.sh`,
     `run_safety_tests.sh`, `run_decay_tests.sh` and this note.
-- Analysis repo, branch `tc-operator-test` (committed 15 December 2026, not pushed):
-  - `awaves/analysis/tc_reference.py`, `awaves/io/amrvac_single_level.py`,
-    `tests/test_tc_reference.py`;
-  - `scripts/tc_operator_test.py`, `scripts/tc_safety_test.py`, `scripts/comb_video_phi_t.py`,
-    `scripts/comb_snapshot_check.py`;
-  - `methods/tc_face_local/`.
+- Development repo: `thermal_conduction/` (the reference solutions, `scripts/` and `tests/`) and
+  `methods/thermal_conduction/`.
+- Analysis repo: `awaves/io/amrvac_single_level.py`, `scripts/comb_*.py` and
+  `methods/temperature_comb/`.
