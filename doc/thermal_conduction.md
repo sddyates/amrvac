@@ -17,7 +17,11 @@ The `&tc_list` provides these options:
 
 - `tc_perpendicular=.true.`: add perpendicular conduction in MHD.
 - `tc_saturate=.true.`: include heat-flux saturation.
-- `tc_slope_limiter`: choose the transverse-gradient limiter.
+- `tc_slope_limiter`: choose the transverse-gradient limiter: `'MC'` (default, also
+  `'woodward'`), `'minmod'`, `'mcbeta'`, `'superbee'`, `'vanleer'`, `'albada'`, `'koren'`,
+  or `'no'` for the plain average. `'no'` and `'albada'` do not guarantee that the
+  temperature stays within its initial range. `'koren'` is not symmetric in its two
+  slopes, so its result depends on the direction in which the grid index runs.
 
 The first two options default to false. If the STS update produces oscillations,
 reduce `sts_dtpar` in `&sts_list` from its default 0.5. These settings apply to

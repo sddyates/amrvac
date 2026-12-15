@@ -41,7 +41,12 @@
 !>    tc_saturate=.true.  ! (default .false. ) turn on thermal conduction saturate effect
 !>    tc_sat_coef=1.1     ! phi in the saturated flux 5 phi rho c**3, Cowie & McKee (1977). Unset: 0.3 for
 !>                        ! FI/PI; for LTE their eq 7 with the local ne (0.97 pure H, 1.11 He/H 0.1)
-!>    tc_slope_limiter='MC' ! choose limiter for slope-limited anisotropic thermal conduction in MHD
+!>    tc_slope_limiter='MC' ! limiter of the transverse gradients of anisotropic thermal conduction in
+!>                        ! MHD: 'MC' (or 'woodward'), 'minmod', 'mcbeta', 'superbee', 'vanleer', 'albada',
+!>                        ! 'koren', or 'no' for the plain average. 'koren' is not symmetric in its two
+!>                        ! slopes, so its result depends on the direction in which the grid index runs.
+!>                        ! 'no' and 'albada' do not return 0 for every pair of slopes of opposite sign,
+!>                        ! so they do not guarantee that T stays within its initial range
 !>    tc_alpha=0.85       ! (default 0.85 in 3D, 0.75 in 2D) MHD: the normal gradient at a face is the
 !>                        ! corner average limited to [alpha, 1/alpha] times the face's own gradient;
 !>                        ! 1 makes it the face's own two-point gradient
@@ -1532,13 +1537,16 @@ contains
     double precision :: lf(ixI^S)
     integer, intent(in)  :: tc_slope_limiter
 
-    double precision, parameter :: qsmall=1.d-12
+    double precision, parameter :: qsmall=1.d-12, c_mcbeta=1.4d0
     double precision :: signf(ixI^S)
     integer :: ixB^L
 
     ixB^L=ixO^L+pm*kr(idims,^D);
     signf(ixO^S)=sign(1.d0,f(ixO^S))
     select case(tc_slope_limiter)
+     case(0)
+       ! 'no' limiter: after both passes, the mean of the four transverse gradients
+       lf(ixO^S)=half*(f(ixB^S)+f(ixO^S))
      case(1)
        ! 'MC' monotonized central limiter Woodward and Collela limiter (eq.3.51h), a factor of 2 is pulled out
        lf(ixO^S)=two*signf(ixO^S)* &
@@ -1560,6 +1568,15 @@ contains
      case(5)
        ! van Leer limiter
        lf(ixO^S)=two*max(f(ixB^S)*f(ixO^S),zero)/(f(ixO^S)+f(ixB^S)+qsmall)
+     case(6)
+       ! 'mcbeta' Woodward and Collela limiter with factor beta, as limiter_mcbeta in mod_limiter
+       lf(ixO^S)=signf(ixO^S)* &
+            max(zero,min(c_mcbeta*dabs(f(ixO^S)),c_mcbeta*signf(ixO^S)*f(ixB^S),&
+            signf(ixO^S)*half*(f(ixB^S)+f(ixO^S))))
+     case(7)
+       ! 'albada' limiter (eq.3.51g), as limiter_albada in mod_limiter
+       lf(ixO^S)=(f(ixB^S)*(f(ixO^S)**2+qsmall)+f(ixO^S)*(f(ixB^S)**2+qsmall))&
+            /(f(ixO^S)**2+f(ixB^S)**2+two*qsmall)
      case default
        call mpistop("Unknown slope limiter for thermal conduction")
     end select

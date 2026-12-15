@@ -1329,8 +1329,9 @@ contains
     fl%trac_T_floor = trac_T_floor / unit_temperature
     select case(tc_slope_limiter)
      case ('no','none')
+       ! plain average of the transverse gradients
        fl%tc_slope_limiter = 0
-     case ('MC')
+     case ('MC','woodward')
        ! monotonized central limiter Woodward and Collela limiter (eq.3.51h)
        fl%tc_slope_limiter = 1
      case('minmod')
@@ -1345,8 +1346,14 @@ contains
      case ('vanleer')
        ! van Leer limiter
        fl%tc_slope_limiter = 5
+     case ('mcbeta')
+       ! MC limiter with factor beta=1.4
+       fl%tc_slope_limiter = 6
+     case ('albada')
+       ! Albada limiter (eq.3.51g)
+       fl%tc_slope_limiter = 7
      case default
-       call mpistop("Unknown tc_slope_limiter, choose MC, minmod, superbee, koren, vanleer")
+       call mpistop("Unknown tc_slope_limiter, see mod_thermal_conduction.t")
     end select
   end subroutine tc_params_read_mhd
 !!end th cond
