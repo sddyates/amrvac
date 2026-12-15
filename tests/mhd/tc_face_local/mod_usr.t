@@ -13,6 +13,11 @@
 !   meridional plane and a hot arc on them (Parrish and Stone 2005, Sharma and Hammett 2007).
 ! test_case='front': 3D, a hot box with a 1/front_ratio contrast over about two cells,
 !   oblique field.
+! test_case='checkerboard': a T checkerboard on a linear background along direction 1, in 2D
+!   Cartesian (geometry='cartesian', cells alternate in x and y) or 3D spherical coordinates
+!   (cells alternate in r and phi).
+!   pert_type 1: (-1)**(i+k) h(i), h = 1 in the middle half of the domain and 0 at its ends
+!             2: (-1)**k, alternating across direction 1 only, no envelope
 ! Ghost cells hold the analytic state (typeboundary 'special'), so faces on the domain edge
 ! see the same pattern as the interior.
 module mod_usr
@@ -21,11 +26,14 @@ module mod_usr
   implicit none
 
   character(len=std_len) :: test_case='operator'
+  character(len=std_len) :: geometry='spherical'
   ! background T(r): 'linear' from T_inner to T_outer, 'coronal' T_inner -> T_peak -> T_inner
   character(len=std_len) :: bg_type='linear'
   double precision :: T_inner=1.d0, T_outer=2.d0, T_peak=1.8d0
   integer :: pert_type=0
   double precision :: pert_amp=0.d0
+  ! checkerboard: change of the background T per cell along direction 1, and T at mid-domain
+  double precision :: grad_cell=0.d0, T_mid=1.d0
   ! h(r) is sin**4 on (pert_r1, pert_r2) and zero outside, C3 so the analytic
   ! operator of the pattern is smooth
   double precision :: pert_r1=1.4d0, pert_r2=2.6d0
@@ -48,7 +56,7 @@ contains
     namelist /usr_list/ test_case, bg_type, T_inner, T_outer, T_peak, pert_type, pert_amp, &
          pert_r1, pert_r2, b_chi_deg, b_phi, B_amp, ring_xc, ring_zc, ring_rin, ring_rout, &
          ring_psi0_deg, ring_dpsi_deg, ring_T_low, ring_T_high, front_ratio, front_T_high, &
-         front_rc, front_dr, front_dth_deg, front_dph_deg, front_width_cells
+         geometry, grad_cell, T_mid, front_rc, front_dr, front_dth_deg, front_dph_deg, front_width_cells
 
     do n = 1, size(files)
       open(unitpar, file=trim(files(n)), status="old")
@@ -71,7 +79,14 @@ contains
     usr_aux_output    => specialvar_output
     usr_add_aux_names => specialvarnames_output
 
-    call set_coordinate_system("spherical")
+    select case(geometry)
+    case('spherical')
+      call set_coordinate_system("spherical")
+    case('cartesian')
+      call set_coordinate_system("Cartesian_2D")
+    case default
+      call mpistop("tc_face_local: unknown geometry")
+    end select
     call mhd_activate()
 
   end subroutine usr_init
@@ -109,7 +124,7 @@ contains
 
     double precision :: hr(ixI^S), sgn(ixI^S), xm(ixI^S), zm(ixI^S), dist(ixI^S), psi(ixI^S)
     double precision :: s(ixI^S), width^D, rmin, rmax
-    integer :: icell(ixI^S)
+    integer :: icell(ixI^S), jcell(ixI^S)
 
     rmin=xprobmin1
     rmax=xprobmax1
@@ -151,6 +166,27 @@ contains
         sgn(ixO^S)=dble(1-2*modulo(icell(ixO^S),2))
       case default
         call mpistop("tc_face_local: pert_type not available in this dimension")
+      end select
+      Te(ixO^S)=Te(ixO^S)+pert_amp*sgn(ixO^S)
+
+    case('checkerboard')
+      call global_index(ixI^L,ixO^L,x,1,icell)
+      call global_index(ixI^L,ixO^L,x,ndim,jcell)
+      ! s: position along direction 1, 0 to 1 over the domain
+      s(ixO^S)=(dble(icell(ixO^S))+0.5d0)/dble(domain_nx1)
+      Te(ixO^S)=T_mid+grad_cell*dble(domain_nx1)*(s(ixO^S)-0.5d0)
+      select case(pert_type)
+      case(0)
+        sgn(ixO^S)=0.d0
+      case(1)
+        ! distance from the nearer end: h rises from 0 at 1/8 to 1 at 1/4 as sin**2
+        hr(ixO^S)=min(max((0.5d0-dabs(s(ixO^S)-0.5d0)-0.125d0)/0.125d0,0.d0),1.d0)
+        hr(ixO^S)=dsin(0.5d0*dpi*hr(ixO^S))**2
+        sgn(ixO^S)=dble(1-2*modulo(icell(ixO^S)+jcell(ixO^S),2))*hr(ixO^S)
+      case(2)
+        sgn(ixO^S)=dble(1-2*modulo(jcell(ixO^S),2))
+      case default
+        call mpistop("tc_face_local: pert_type not available for the checkerboard")
       end select
       Te(ixO^S)=Te(ixO^S)+pert_amp*sgn(ixO^S)
 
